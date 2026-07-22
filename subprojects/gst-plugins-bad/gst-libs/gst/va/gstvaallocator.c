@@ -2056,6 +2056,110 @@ gst_va_buffer_get_surface (GstBuffer * buffer)
   return _memory_get_surface (mem);
 }
 
+static GQuark
+gst_va_buffer_aux_surface_quark (void)
+{
+  static GQuark quark = 0;
+  if (G_UNLIKELY (quark == 0))
+    quark = g_quark_from_static_string ("GstVaBufferAuxSurface");
+  return quark;
+}
+
+gboolean
+gst_va_buffer_create_aux_surface_full (GstBuffer * buffer, guint width,
+    guint height)
+{
+  GstMemory *mem;
+  VASurfaceID surface = VA_INVALID_ID;
+  GstVaDisplay *display = NULL;
+  GstVideoFormat format;
+  GstVaBufferSurface *surface_buffer;
+
+  mem = gst_buffer_peek_memory (buffer, 0);
+  if (!mem)
+    return FALSE;
+
+  surface_buffer = gst_mini_object_get_qdata (GST_MINI_OBJECT (mem),
+      gst_va_buffer_aux_surface_quark ());
+  if (surface_buffer)
+    return TRUE;
+
+  if (!mem->allocator)
+    return FALSE;
+
+  if (GST_IS_VA_DMABUF_ALLOCATOR (mem->allocator)) {
+    GstVaDmabufAllocator *self = GST_VA_DMABUF_ALLOCATOR (mem->allocator);
+    guint32 fourcc, rt_format;
+
+    format = GST_VIDEO_INFO_FORMAT (&self->info.vinfo);
+    fourcc = gst_va_fourcc_from_video_format (format);
+    rt_format = gst_va_chroma_from_video_format (format);
+    if (fourcc == 0 || rt_format == 0) {
+      GST_ERROR_OBJECT (self, "Unsupported format: %s",
+          gst_video_format_to_string (format));
+      return FALSE;
+    }
+
+    display = self->display;
+    if (!va_create_surfaces (self->display, rt_format, fourcc,
+            width ? width : GST_VIDEO_INFO_WIDTH (&self->info.vinfo),
+            height ? height : GST_VIDEO_INFO_HEIGHT (&self->info.vinfo),
+            self->usage_hint, NULL, 0, NULL, &surface, 1))
+      return FALSE;
+  } else if (GST_IS_VA_ALLOCATOR (mem->allocator)) {
+    GstVaAllocator *self = GST_VA_ALLOCATOR (mem->allocator);
+
+    if (self->rt_format == 0) {
+      GST_ERROR_OBJECT (self, "Unknown fourcc or chroma format");
+      return FALSE;
+    }
+
+    display = self->display;
+    format = GST_VIDEO_INFO_FORMAT (&self->info);
+    if (!va_create_surfaces (self->display, self->rt_format, self->fourcc,
+            width ? width : GST_VIDEO_INFO_WIDTH (&self->info),
+            height ? height : GST_VIDEO_INFO_HEIGHT (&self->info),
+            self->usage_hint, NULL, 0, NULL, &surface, 1))
+      return FALSE;
+  } else {
+    g_assert_not_reached ();
+  }
+
+  if (!display || surface == VA_INVALID_ID)
+    return FALSE;
+
+  surface_buffer = gst_va_buffer_surface_new (display, surface);
+  gst_mini_object_set_qdata (GST_MINI_OBJECT (mem),
+      gst_va_buffer_aux_surface_quark (), surface_buffer,
+      gst_va_buffer_surface_unref);
+
+  return TRUE;
+}
+
+gboolean
+gst_va_buffer_create_aux_surface (GstBuffer * buffer)
+{
+  return gst_va_buffer_create_aux_surface_full (buffer, 0, 0);
+}
+
+VASurfaceID
+gst_va_buffer_get_aux_surface (GstBuffer * buffer)
+{
+  GstVaBufferSurface *surface_buffer;
+  GstMemory *mem;
+
+  mem = gst_buffer_peek_memory (buffer, 0);
+  if (!mem)
+    return VA_INVALID_ID;
+
+  surface_buffer = gst_mini_object_get_qdata (GST_MINI_OBJECT (mem),
+      gst_va_buffer_aux_surface_quark ());
+  if (!surface_buffer)
+    return VA_INVALID_ID;
+
+  return surface_buffer->surface;
+}
+
 /**
  * gst_va_buffer_peek_display:
  * @buffer: a #GstBuffer
