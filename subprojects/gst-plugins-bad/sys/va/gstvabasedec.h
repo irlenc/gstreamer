@@ -128,6 +128,7 @@ struct _GstVaBaseDecClass
 
   GstVaCodecs codec;
   gchar *render_device_path;
+  gboolean supports_sfc;
   /* The parent class in GType hierarchy */
   GstObjectClass *parent_decoder_class;
 };

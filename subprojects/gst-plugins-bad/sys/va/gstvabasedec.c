@@ -738,65 +738,76 @@ gst_va_base_dec_negotiate (GstVideoDecoder * decoder)
 
   base->need_negotiation = FALSE;
 
-  if (!gst_va_decoder_config_is_equal (base->decoder, base->profile,
-          base->rt_format, base->width, base->height)) {
-    if (gst_va_decoder_is_open (base->decoder) &&
-        !gst_va_decoder_close (base->decoder)) {
-      GST_WARNING_OBJECT (decoder, "Failed to close decoder");
-      return FALSE;
-    }
+  {
+    GstVaBaseDecClass *klass = GST_VA_BASE_DEC_GET_CLASS (base);
+    gint disp_w = GST_VIDEO_INFO_WIDTH (&base->output_info);
+    gint disp_h = GST_VIDEO_INFO_HEIGHT (&base->output_info);
+    gboolean want_sfc = FALSE;
+    guint out_w = 0, out_h = 0;
 
-    /* Decode-time SFC scaling: negotiate the scaled size downstream and keep
-     * the DPB at coded size on per-buffer aux surfaces. The SFC crops the
-     * display region and scales in one fixed-function pass, so the output
-     * needs no alignment metadata. Interlaced content stays on the plain
-     * path: fields would each trigger the processing pass. */
-    base->apply_sfc = FALSE;
-    /* Strict downscale only: an equal-size target would spend the SFC on a
-     * 1:1 pass, so a caller can set the target to its canvas unconditionally
-     * and same-size content decodes on the plain path. */
-    if (base->sfc_width > 0 && base->sfc_height > 0
-        && (gint) base->sfc_width <= GST_VIDEO_INFO_WIDTH (&base->output_info)
-        && (gint) base->sfc_height <=
-        GST_VIDEO_INFO_HEIGHT (&base->output_info)
-        && ((gint) base->sfc_width < GST_VIDEO_INFO_WIDTH (&base->output_info)
-            || (gint) base->sfc_height <
-            GST_VIDEO_INFO_HEIGHT (&base->output_info))
+    /* Decode-time SFC scaling: fit the display size inside sfc-width x
+     * sfc-height while keeping its aspect ratio and even dimensions, on
+     * progressive H.264/H.265 streams strictly larger than the box. */
+    if (klass->supports_sfc && base->sfc_width > 0 && base->sfc_height > 0
+        && disp_w > 0 && disp_h > 0
+        && (disp_w > (gint) base->sfc_width || disp_h > (gint) base->sfc_height)
         && GST_VIDEO_INFO_INTERLACE_MODE (&base->output_info) ==
         GST_VIDEO_INTERLACE_MODE_PROGRESSIVE
         && gst_va_decoder_has_processing (base->decoder, base->profile)) {
-      base->apply_sfc = TRUE;
+      if ((gint64) disp_w * base->sfc_height >=
+          (gint64) base->sfc_width * disp_h) {
+        out_w = base->sfc_width & ~1u;
+        out_h = (guint) (((gint64) out_w * disp_h) / disp_w) & ~1u;
+      } else {
+        out_h = base->sfc_height & ~1u;
+        out_w = (guint) (((gint64) out_h * disp_w) / disp_h) & ~1u;
+      }
+      if (out_w >= 2 && out_h >= 2
+          && (out_w < (guint) disp_w || out_h < (guint) disp_h)) {
+        want_sfc = TRUE;
+      }
+    }
 
+    if (!gst_va_decoder_config_is_equal (base->decoder, base->profile,
+            base->rt_format, base->width, base->height)
+        || want_sfc != base->apply_sfc) {
+      if (gst_va_decoder_is_open (base->decoder) &&
+          !gst_va_decoder_close (base->decoder)) {
+        GST_WARNING_OBJECT (decoder, "Failed to close decoder");
+        return FALSE;
+      }
+
+      base->apply_sfc = want_sfc;
+      gst_va_decoder_enable_processing (base->decoder, base->apply_sfc);
+
+      if (!gst_va_decoder_open (base->decoder, base->profile, base->rt_format)) {
+        GST_WARNING_OBJECT (decoder, "Failed to open decoder");
+        return FALSE;
+      }
+      if (!gst_va_decoder_set_frame_size (base->decoder, base->width,
+              base->height)) {
+        GST_WARNING_OBJECT (decoder, "Failed to set frame size");
+        return FALSE;
+      }
+    }
+
+    if (base->apply_sfc) {
       base->sfc_input_region = (VARectangle) {
         .x = base->need_valign ? base->valign.padding_left : 0,
         .y = base->need_valign ? base->valign.padding_top : 0,
-        .width = GST_VIDEO_INFO_WIDTH (&base->output_info),
-        .height = GST_VIDEO_INFO_HEIGHT (&base->output_info),
+        .width = disp_w,
+        .height = disp_h,
       };
       base->sfc_output_region = (VARectangle) {
         .x = 0,
         .y = 0,
-        .width = base->sfc_width,
-        .height = base->sfc_height,
+        .width = out_w,
+        .height = out_h,
       };
       base->need_valign = FALSE;
-      GST_VIDEO_INFO_WIDTH (&base->output_info) = base->sfc_width;
-      GST_VIDEO_INFO_HEIGHT (&base->output_info) = base->sfc_height;
 
       GST_INFO_OBJECT (base, "decode-time SFC scale %dx%d -> %ux%u",
-          base->sfc_input_region.width, base->sfc_input_region.height,
-          base->sfc_width, base->sfc_height);
-    }
-    gst_va_decoder_enable_processing (base->decoder, base->apply_sfc);
-
-    if (!gst_va_decoder_open (base->decoder, base->profile, base->rt_format)) {
-      GST_WARNING_OBJECT (decoder, "Failed to open decoder");
-      return FALSE;
-    }
-    if (!gst_va_decoder_set_frame_size (base->decoder, base->width,
-            base->height)) {
-      GST_WARNING_OBJECT (decoder, "Failed to set frame size");
-      return FALSE;
+          disp_w, disp_h, out_w, out_h);
     }
   }
 
@@ -880,21 +891,24 @@ gst_va_base_dec_class_init (GstVaBaseDecClass * klass, GstVaCodecs codec,
    * needed. The caller owns aspect handling. Takes effect on the next
    * sequence negotiation.
    */
-  g_object_class_install_property (object_class, GST_VA_DEC_PROP_SFC_WIDTH,
-      g_param_spec_uint ("sfc-width", "SFC output width",
-          "Decode-time downscale target width (0 = disabled)",
-          0, 16384, 0, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+  klass->supports_sfc = (codec == H264 || codec == HEVC);
+  if (klass->supports_sfc) {
+    g_object_class_install_property (object_class, GST_VA_DEC_PROP_SFC_WIDTH,
+        g_param_spec_uint ("sfc-width", "SFC output width",
+            "Decode-time downscale target width (0 = disabled)",
+            0, 16384, 0, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
 
-  /**
-   * GstVaBaseDec:sfc-height:
-   *
-   * Decode-time downscale target height, 0 disables. See
-   * #GstVaBaseDec:sfc-width.
-   */
-  g_object_class_install_property (object_class, GST_VA_DEC_PROP_SFC_HEIGHT,
-      g_param_spec_uint ("sfc-height", "SFC output height",
-          "Decode-time downscale target height (0 = disabled)",
-          0, 16384, 0, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+    /**
+     * GstVaBaseDec:sfc-height:
+     *
+     * Decode-time downscale target height, 0 disables. See
+     * #GstVaBaseDec:sfc-width.
+     */
+    g_object_class_install_property (object_class, GST_VA_DEC_PROP_SFC_HEIGHT,
+        g_param_spec_uint ("sfc-height", "SFC output height",
+            "Decode-time downscale target height (0 = disabled)",
+            0, 16384, 0, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+  }
 }
 
 static inline GstVideoFormat
@@ -1310,7 +1324,13 @@ gst_va_base_dec_set_output_state (GstVaBaseDec * base)
   GstVideoFormat format = GST_VIDEO_FORMAT_UNKNOWN;
   guint64 modifier;
   GstCapsFeatures *capsfeatures = NULL;
-  GstVideoInfo *info = &base->output_info;
+  GstVideoInfo scaled_info = base->output_info;
+  GstVideoInfo *info = &scaled_info;
+
+  if (base->apply_sfc) {
+    GST_VIDEO_INFO_WIDTH (info) = base->sfc_output_region.width;
+    GST_VIDEO_INFO_HEIGHT (info) = base->sfc_output_region.height;
+  }
 
   if (base->output_state)
     gst_video_codec_state_unref (base->output_state);
