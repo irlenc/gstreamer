@@ -1271,6 +1271,7 @@ gst_va_encode_picture_new (GstVaEncoder * self, GstBuffer * raw_buffer)
   pic->display = gst_object_ref (self->display);
   pic->coded_buffer = coded_buffer;
   pic->corrupt = FALSE;
+  pic->coded_read = FALSE;
   pic->encoder = gst_object_ref (self);
   pic->coded_generation = coded_generation;
 
@@ -1286,7 +1287,7 @@ gst_va_encode_picture_free (GstVaEncodePicture * pic)
 
   _destroy_all_buffers (pic);
 
-  if (pic->encoder && pic->coded_buffer != VA_INVALID_ID) {
+  if (pic->encoder && pic->coded_read && pic->coded_buffer != VA_INVALID_ID) {
     GstVaEncoder *self = pic->encoder;
 
     /* Enough for the pictures of a reorder window in flight; a burst

@@ -464,6 +464,7 @@ gst_va_base_enc_create_output_buffer (GstVaBaseEnc * base,
   gst_buffer_unmap (buf, &info);
 
   va_unmap_buffer (base->display, picture->coded_buffer);
+  picture->coded_read = TRUE;
 
   return buf;
 }
@@ -491,6 +492,8 @@ gst_va_base_enc_copy_output_data (GstVaBaseEnc * base,
 
 out:
   va_unmap_buffer (base->display, picture->coded_buffer);
+  if (ret_sz > 0)
+    picture->coded_read = TRUE;
   return ret_sz;
 }
 

@@ -42,6 +42,7 @@ struct _GstVaEncodePicture
 
   VABufferID coded_buffer;
   gboolean corrupt;
+  gboolean coded_read;
 
   /* Where the coded buffer goes back to for reuse, and which of the
    * encoder's contexts it was made for. */
