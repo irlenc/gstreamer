@@ -2819,6 +2819,7 @@ gst_va_h265_enc_reset_state (GstVaBaseEnc * base)
   self->rc.target_usage = self->prop.target_usage;
   self->rc.cpb_size = self->prop.cpb_size;
   self->skip_repeats = self->prop.skip_repeats;
+  base->detect_repeats = self->skip_repeats;
   self->app_rc = self->prop.app_rc;
   GST_OBJECT_UNLOCK (self);
 

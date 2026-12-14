@@ -1732,6 +1732,7 @@ gst_va_h264_enc_reset_state (GstVaBaseEnc * base)
   self->rc_update_pending = FALSE;
 
   self->skip_repeats = self->prop.skip_repeats;
+  base->detect_repeats = self->skip_repeats;
   self->skip_run = 0;
   self->skip_pps_valid = FALSE;
   gst_va_coded_rate_reset (&self->coded_rate);

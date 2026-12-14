@@ -90,6 +90,7 @@ struct _GstVaBaseEnc
    * retune the running encoder instead of reopening it, which would
    * start a new IDR. */
   gboolean rc_reconf;
+  gboolean detect_repeats;
 
   gboolean is_live;
 

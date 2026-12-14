@@ -536,6 +536,8 @@ gst_va_base_enc_propose_allocation (GstVideoEncoder * venc, GstQuery * query)
 
   /* Testing showed that we need at least 3 buffers for good performance */
   min_buffers = MAX (min_buffers, 3);
+  if (base->detect_repeats)
+    min_buffers += 1;
 
   pool = gst_va_pool_new_with_config (caps, min_buffers, 0, usage_hint,
       GST_VA_FEATURE_AUTO, allocator, &params);
@@ -786,7 +788,14 @@ gst_va_base_enc_reset (GstVaBaseEnc * base)
 static gboolean
 _input_repeats_last (GstVaBaseEnc * base, GstBuffer * input)
 {
-  GstBuffer *last = base->priv->last_input;
+  GstBuffer *last;
+
+  if (!base->detect_repeats) {
+    gst_clear_buffer (&base->priv->last_input);
+    return FALSE;
+  }
+
+  last = base->priv->last_input;
   gboolean repeat = FALSE;
   guint i, n;
 
