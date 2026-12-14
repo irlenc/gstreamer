@@ -651,6 +651,10 @@ _try_to_push_out_one_buffer (GstVaBaseEnc * base)
 
   frame_enc = gst_va_get_enc_frame (frame_out);
 
+  /* Skip frames carry no VA encode picture and are immediately ready. */
+  if (!frame_enc->picture)
+    return _push_out_one_buffer (base);
+
   surface = gst_va_encode_picture_get_reconstruct_surface (frame_enc->picture);
 
   ready = va_check_surface_has_status (base->display, surface, VASurfaceReady);
