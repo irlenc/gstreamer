@@ -3421,8 +3421,13 @@ _encode_one_frame (GstVaH264Enc * self, GstVideoCodecFrame * gst_frame)
   }
 
   _fill_pps (&pic_param, &self->sequence_hdr, &pps);
-  self->skip_pps = pps;
-  self->skip_pps_valid = TRUE;
+  /* Only a PPS and SPS gstva wrote itself describe the stream. */
+  if ((self->packed_headers &
+          (VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE)) ==
+      (VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE)) {
+    self->skip_pps = pps;
+    self->skip_pps_valid = TRUE;
+  }
 
   if ((self->packed_headers & VA_ENC_PACKED_HEADER_PICTURE)
       && frame->type == GST_H264_I_SLICE
