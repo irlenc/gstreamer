@@ -1540,24 +1540,27 @@ gst_va_compositor_aggregate_frames (GstVideoAggregator * vagg,
   GArray *snapshot = NULL;
   guint generation = 0;
 
+  if (gst_va_compositor_reuse_output (self, outbuf, &snapshot,
+          &generation)) {
+    GST_LOG_OBJECT (self, "inputs unchanged, repeating the last output");
+    return GST_FLOW_OK;
+  }
+
   GST_OBJECT_LOCK (self);
   have_sample = gst_va_compositor_has_sample (self);
-  if (!have_sample)
-    gst_va_compositor_memo_reset (self);
   GST_OBJECT_UNLOCK (self);
 
   /* Nothing to blend. Paint the buffer the aggregator handed us and ship that,
    * rather than whatever the pool happened to contain. Done before anything
    * takes a second ref, because mapping for write needs a writable buffer. */
   if (!have_sample) {
-    if (!gst_va_compositor_clear_output (self, outbuf))
+    if (!gst_va_compositor_clear_output (self, outbuf)) {
+      if (snapshot)
+        g_array_unref (snapshot);
       return GST_FLOW_ERROR;
-    return GST_FLOW_OK;
-  }
-
-  if (gst_va_compositor_reuse_output (self, outbuf, &snapshot,
-          &generation)) {
-    GST_LOG_OBJECT (self, "inputs unchanged, repeating the last output");
+    }
+    if (snapshot)
+      gst_va_compositor_memo_store (self, snapshot, outbuf, generation);
     return GST_FLOW_OK;
   }
 
