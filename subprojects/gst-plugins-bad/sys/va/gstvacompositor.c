@@ -937,24 +937,94 @@ struct _GstVaCompositorSampleGenerator
   GstVaComposeSample sample;
 };
 
-/* The destination rectangle a pad blits to, mirroring the sample geometry in
- * gst_va_compositor_sample_next(). Called with the pad's object lock held. */
-static void
-gst_va_compositor_pad_output_region (GstVideoAggregatorPad * vaggpad,
-    VARectangle * region)
+/* Clips a pad's destination to the output and shrinks its source to match.
+ * Returns FALSE when no part of the destination is on the output. */
+static gboolean
+_clip_to_output (gint64 * dx, gint64 * dy, gint64 * dw, gint64 * dh,
+    gint64 * sx, gint64 * sy, gint64 * sw, gint64 * sh, gint64 out_w,
+    gint64 out_h)
+{
+  gint64 x0 = MAX (*dx, 0), y0 = MAX (*dy, 0);
+  gint64 x1 = MIN (*dx + *dw, out_w), y1 = MIN (*dy + *dh, out_h);
+
+  if (x1 <= x0 || y1 <= y0 || *dw <= 0 || *dh <= 0 || *sw <= 0 || *sh <= 0)
+    return FALSE;
+
+  *sx += (x0 - *dx) * *sw / *dw;
+  *sy += (y0 - *dy) * *sh / *dh;
+  *sw = MAX (1, (x1 - x0) * *sw / *dw);
+  *sh = MAX (1, (y1 - y0) * *sh / *dh);
+  *dx = x0;
+  *dy = y0;
+  *dw = x1 - x0;
+  *dh = y1 - y0;
+  return TRUE;
+}
+
+/* Computes the clipped source and destination rectangles for a pad against the
+ * compositor output. Returns FALSE when the pad lies completely outside the
+ * output. Called with the pad's object lock held. */
+static gboolean
+gst_va_compositor_pad_regions (GstVideoAggregator * vagg,
+    GstVideoAggregatorPad * vaggpad, const GstVideoCropMeta * crop,
+    VARectangle * in_region, VARectangle * out_region)
 {
   GstVaCompositorPad *pad = GST_VA_COMPOSITOR_PAD (vaggpad);
+  gint64 sx = crop ? crop->x : 0;
+  gint64 sy = crop ? crop->y : 0;
+  gint64 sw = crop ? crop->width : GST_VIDEO_INFO_WIDTH (&vaggpad->info);
+  gint64 sh = crop ? crop->height : GST_VIDEO_INFO_HEIGHT (&vaggpad->info);
+  gint64 dx = pad->xpos;
+  gint64 dy = pad->ypos;
+  gint64 dw = (pad->width == DEFAULT_PAD_WIDTH)
+      ? GST_VIDEO_INFO_WIDTH (&vaggpad->info) : pad->width;
+  gint64 dh = (pad->height == DEFAULT_PAD_HEIGHT)
+      ? GST_VIDEO_INFO_HEIGHT (&vaggpad->info) : pad->height;
+  gint64 out_w = GST_VIDEO_INFO_WIDTH (&vagg->info);
+  gint64 out_h = GST_VIDEO_INFO_HEIGHT (&vagg->info);
 
-  /* *INDENT-OFF* */
-  *region = (VARectangle) {
-    .x = pad->xpos,
-    .y = pad->ypos,
-    .width = (pad->width == DEFAULT_PAD_WIDTH)
-        ? GST_VIDEO_INFO_WIDTH (&vaggpad->info) : pad->width,
-    .height = (pad->height == DEFAULT_PAD_HEIGHT)
-        ? GST_VIDEO_INFO_HEIGHT (&vaggpad->info) : pad->height,
-  };
-  /* *INDENT-ON* */
+  if (!_clip_to_output (&dx, &dy, &dw, &dh, &sx, &sy, &sw, &sh, out_w, out_h))
+    return FALSE;
+
+  /* Align source offset to chroma subsampling grid when clipped. */
+  if (vaggpad->info.finfo) {
+    gint w_sub = GST_VIDEO_FORMAT_INFO_W_SUB (vaggpad->info.finfo, 1);
+    gint h_sub = GST_VIDEO_FORMAT_INFO_H_SUB (vaggpad->info.finfo, 1);
+    if (w_sub > 0) {
+      gint64 mask = ((gint64) 1 << w_sub) - 1;
+      gint64 adj = sx & mask;
+      sx -= adj;
+      sw = MIN (sw + adj, GST_VIDEO_INFO_WIDTH (&vaggpad->info) - sx);
+    }
+    if (h_sub > 0) {
+      gint64 mask = ((gint64) 1 << h_sub) - 1;
+      gint64 adj = sy & mask;
+      sy -= adj;
+      sh = MIN (sh + adj, GST_VIDEO_INFO_HEIGHT (&vaggpad->info) - sy);
+    }
+  }
+
+  if (in_region) {
+    /* *INDENT-OFF* */
+    *in_region = (VARectangle) {
+      .x = (gint16) CLAMP (sx, G_MININT16, G_MAXINT16),
+      .y = (gint16) CLAMP (sy, G_MININT16, G_MAXINT16),
+      .width = (guint16) CLAMP (sw, 1, G_MAXUINT16),
+      .height = (guint16) CLAMP (sh, 1, G_MAXUINT16),
+    };
+    /* *INDENT-ON* */
+  }
+  if (out_region) {
+    /* *INDENT-OFF* */
+    *out_region = (VARectangle) {
+      .x = (gint16) CLAMP (dx, 0, G_MAXINT16),
+      .y = (gint16) CLAMP (dy, 0, G_MAXINT16),
+      .width = (guint16) CLAMP (dw, 1, G_MAXUINT16),
+      .height = (guint16) CLAMP (dh, 1, G_MAXUINT16),
+    };
+    /* *INDENT-ON* */
+  }
+  return TRUE;
 }
 
 static gboolean
@@ -975,19 +1045,23 @@ gst_va_compositor_region_contains (const VARectangle * outer,
  * covering pad only obscures when nothing of the pad below can show through:
  * full global alpha and a format with no alpha channel. */
 static gboolean
-gst_va_compositor_pad_obscured (GstVideoAggregatorPad * vaggpad, GList * later)
+gst_va_compositor_pad_obscured (GstVideoAggregator * vagg,
+    GstVideoAggregatorPad * vaggpad, GList * later)
 {
   VARectangle region, above;
+  gboolean visible;
   GList *l;
 
   GST_OBJECT_LOCK (vaggpad);
-  gst_va_compositor_pad_output_region (vaggpad, &region);
+  visible = gst_va_compositor_pad_regions (vagg, vaggpad, NULL, NULL, &region);
   GST_OBJECT_UNLOCK (vaggpad);
+  if (!visible)
+    return TRUE;
 
   for (l = later; l; l = l->next) {
     GstVideoAggregatorPad *vaggpad_above = GST_VIDEO_AGGREGATOR_PAD (l->data);
     GstVaCompositorPad *pad_above = GST_VA_COMPOSITOR_PAD (l->data);
-    gboolean covers;
+    gboolean above_visible, covers;
 
     if (!gst_video_aggregator_pad_has_current_buffer (vaggpad_above))
       continue;
@@ -998,8 +1072,11 @@ gst_va_compositor_pad_obscured (GstVideoAggregatorPad * vaggpad, GList * later)
       GST_OBJECT_UNLOCK (vaggpad_above);
       continue;
     }
-    gst_va_compositor_pad_output_region (vaggpad_above, &above);
+    above_visible =
+        gst_va_compositor_pad_regions (vagg, vaggpad_above, NULL, NULL, &above);
     GST_OBJECT_UNLOCK (vaggpad_above);
+    if (!above_visible)
+      continue;
 
     covers = gst_va_compositor_region_contains (&above, &region);
     if (covers)
@@ -1041,7 +1118,8 @@ gst_va_compositor_sample_next (gpointer data)
       continue;
 
     /* generator->current already points at the pads drawn on top of this one */
-    if (gst_va_compositor_pad_obscured (vaggpad, generator->current))
+    if (gst_va_compositor_pad_obscured (GST_VIDEO_AGGREGATOR (generator->comp),
+            vaggpad, generator->current))
       continue;
 
     inbuf = gst_video_aggregator_pad_get_current_buffer (vaggpad);
@@ -1053,28 +1131,31 @@ gst_va_compositor_sample_next (gpointer data)
 
     crop = gst_buffer_get_video_crop_meta (buf);
 
-    GST_OBJECT_LOCK (vaggpad);
-    /* *INDENT-OFF* */
-    generator->sample = (GstVaComposeSample) {
-      .buffer = buf,
-      .input_region = (VARectangle) {
-        .x = crop ? crop->x : 0,
-        .y = crop ? crop->y : 0,
-        .width = crop ? crop->width : GST_VIDEO_INFO_WIDTH (&vaggpad->info),
-        .height = crop ? crop->height : GST_VIDEO_INFO_HEIGHT (&vaggpad->info),
-      },
-      .output_region = (VARectangle) {
-        .x = pad->xpos,
-        .y = pad->ypos,
-        .width = (pad->width == DEFAULT_PAD_WIDTH)
-            ? GST_VIDEO_INFO_WIDTH (&vaggpad->info) : pad->width,
-        .height = (pad->height == DEFAULT_PAD_HEIGHT)
-            ? GST_VIDEO_INFO_HEIGHT (&vaggpad->info) : pad->height,
-      },
-      .alpha = pad->alpha,
-    };
-    /* *INDENT-ON* */
-    GST_OBJECT_UNLOCK (vaggpad);
+    {
+      VARectangle in_reg, out_reg;
+      gboolean visible;
+
+      GST_OBJECT_LOCK (vaggpad);
+      visible = gst_va_compositor_pad_regions (
+          GST_VIDEO_AGGREGATOR (generator->comp), vaggpad, crop, &in_reg,
+          &out_reg);
+      if (visible) {
+        /* *INDENT-OFF* */
+        generator->sample = (GstVaComposeSample) {
+          .buffer = buf,
+          .input_region = in_reg,
+          .output_region = out_reg,
+          .alpha = pad->alpha,
+        };
+        /* *INDENT-ON* */
+      }
+      GST_OBJECT_UNLOCK (vaggpad);
+
+      if (!visible) {
+        gst_buffer_unref (buf);
+        continue;
+      }
+    }
 
     return &generator->sample;
   }
@@ -1120,11 +1201,20 @@ gst_va_compositor_copy_output_buffer (GstVaCompositor * self,
 static gboolean
 gst_va_compositor_has_sample (GstVaCompositor * self)
 {
+  GstVideoAggregator *vagg = GST_VIDEO_AGGREGATOR (self);
   GList *l;
 
   for (l = GST_ELEMENT (self)->sinkpads; l; l = l->next) {
-    if (gst_video_aggregator_pad_has_current_buffer (GST_VIDEO_AGGREGATOR_PAD
-            (l->data)))
+    GstVideoAggregatorPad *vaggpad = GST_VIDEO_AGGREGATOR_PAD (l->data);
+    gboolean visible;
+
+    if (!gst_video_aggregator_pad_has_current_buffer (vaggpad))
+      continue;
+
+    GST_OBJECT_LOCK (vaggpad);
+    visible = gst_va_compositor_pad_regions (vagg, vaggpad, NULL, NULL, NULL);
+    GST_OBJECT_UNLOCK (vaggpad);
+    if (visible)
       return TRUE;
   }
 
@@ -1220,20 +1310,21 @@ gst_va_compositor_memo_snapshot (GstVaCompositor * self)
     buffer = gst_video_aggregator_pad_get_current_buffer (vaggpad);
     crop = gst_buffer_get_video_crop_meta (buffer);
 
+    {
+      gboolean visible;
+
+      GST_OBJECT_LOCK (vaggpad);
+      visible = gst_va_compositor_pad_regions (GST_VIDEO_AGGREGATOR (self),
+          vaggpad, crop, &entry.input_region, &entry.output_region);
+      entry.alpha = pad->alpha;
+      entry.format = GST_VIDEO_INFO_FORMAT (&vaggpad->info);
+      GST_OBJECT_UNLOCK (vaggpad);
+      if (!visible)
+        continue;
+    }
+
     entry.pad = GST_PAD (pad);
     entry.buffer = gst_buffer_ref (buffer);
-
-    GST_OBJECT_LOCK (vaggpad);
-    gst_va_compositor_pad_output_region (vaggpad, &entry.output_region);
-    entry.input_region = (VARectangle) {
-      .x = crop ? crop->x : 0,
-      .y = crop ? crop->y : 0,
-      .width = crop ? crop->width : GST_VIDEO_INFO_WIDTH (&vaggpad->info),
-      .height = crop ? crop->height : GST_VIDEO_INFO_HEIGHT (&vaggpad->info),
-    };
-    entry.alpha = pad->alpha;
-    entry.format = GST_VIDEO_INFO_FORMAT (&vaggpad->info);
-    GST_OBJECT_UNLOCK (vaggpad);
 
     g_array_append_val (snapshot, entry);
   }
@@ -1360,7 +1451,7 @@ gst_va_compositor_pass_single_pad (GstVaCompositor * self, GstBuffer * outbuf)
 
     if (!gst_video_aggregator_pad_has_current_buffer (vaggpad))
       continue;
-    if (gst_va_compositor_pad_obscured (vaggpad, l->next))
+    if (gst_va_compositor_pad_obscured (vagg, vaggpad, l->next))
       continue;
     if (visible) {
       GST_OBJECT_UNLOCK (self);
@@ -1378,8 +1469,8 @@ gst_va_compositor_pass_single_pad (GstVaCompositor * self, GstBuffer * outbuf)
   inbuf = gst_buffer_ref (gst_video_aggregator_pad_get_current_buffer (visible));
 
   GST_OBJECT_LOCK (visible);
-  gst_va_compositor_pad_output_region (visible, &region);
-  ok = pad->alpha >= 1.0 && !GST_VIDEO_INFO_HAS_ALPHA (&visible->info)
+  ok = gst_va_compositor_pad_regions (vagg, visible, NULL, NULL, &region)
+      && pad->alpha >= 1.0 && !GST_VIDEO_INFO_HAS_ALPHA (&visible->info)
       && region.x == 0 && region.y == 0
       && region.width == GST_VIDEO_INFO_WIDTH (&vagg->info)
       && region.height == GST_VIDEO_INFO_HEIGHT (&vagg->info)
