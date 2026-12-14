@@ -169,6 +169,12 @@ SrtOption srt_options[] = {
 
 static gint srt_init_refcount = 0;
 
+static void
+_chain_cancel (GCancellable * source, gpointer target)
+{
+  g_cancellable_cancel (G_CANCELLABLE (target));
+}
+
 GSocketAddress *
 gst_srt_object_resolve (GstSRTObject * srtobject, const gchar * address,
     guint port, GError ** err_out)
@@ -196,7 +202,7 @@ gst_srt_object_resolve (GstSRTObject * srtobject, const gchar * address,
     resolve_cancellable = g_cancellable_new ();
     if (srtobject->cancellable != NULL) {
       cancel_id = g_cancellable_connect (srtobject->cancellable,
-          G_CALLBACK (g_cancellable_cancel), g_object_ref (resolve_cancellable),
+          G_CALLBACK (_chain_cancel), g_object_ref (resolve_cancellable),
           g_object_unref);
     }
 
