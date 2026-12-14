@@ -272,6 +272,24 @@ gst_va_rate_control_pick (GstVaRateControl * rc, GstVaRcFrameType type,
 
 /* A frame period whose picture was not coded by the hardware, a
  * repeat coded as a skip picture of @bits. */
+/* Returns TRUE when even at max_qp the predicted picture would still push the
+ * buffer over its overflow limit, so the encoder should emit a skip picture
+ * instead of overshooting the target bitrate. */
+gboolean
+gst_va_rate_control_should_skip (const GstVaRateControl * rc,
+    GstVaRcFrameType type)
+{
+  gdouble log_complexity, limit;
+
+  if (type != GST_VA_RC_FRAME_P || !rc->seen[GST_VA_RC_FRAME_P])
+    return FALSE;
+
+  log_complexity = rc->log_complexity_p + rc->log_ratio[type];
+  limit = rc->buffer_size * OVERFLOW_LEVEL;
+  return rc->fullness + PREDICTION_MARGIN * _predict_bits (log_complexity,
+      (gint) rc->max_qp) > limit;
+}
+
 void
 gst_va_rate_control_skip (GstVaRateControl * rc, guint bits)
 {

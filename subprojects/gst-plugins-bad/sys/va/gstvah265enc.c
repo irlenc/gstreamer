@@ -117,6 +117,7 @@ enum
   PROP_NUM_TILE_ROWS,
   PROP_SKIP_REPEATS,
   PROP_APP_RATE_CONTROL,
+  PROP_RATE_CONTROL_SKIPS,
   PROP_INTRA_REFRESH_TYPE,
   PROP_INTRA_REFRESH_CYCLE_SIZE,
   PROP_INTRA_REFRESH_QP_DELTA,
@@ -398,6 +399,7 @@ struct _GstVaH265Enc
    * keeps the mode the stream is built for. */
   gboolean app_rc;
   GstVaRateControl app_rate_control;
+  guint64 rate_control_skips;
 
   GstVaIntraRefresh ir;
 };
@@ -2263,15 +2265,22 @@ _decide_skip (GstVaH265Enc * self, GstVaH265EncFrame * frame)
 {
   guint max_run = MIN (MAX_SKIP_RUN, self->gop.max_pic_order_cnt / 4 - 1);
 
-  if (self->skip_repeats && frame->base.repeat
-      && frame->type == GST_H265_P_SLICE && self->gop.num_bframes == 0
-      && self->skip_pps_valid && !_is_tile_enabled (self)
-      && !_is_scc_enabled (self) && self->skip_run < max_run) {
-    frame->is_skip = TRUE;
-    frame->is_ref = FALSE;
-    self->skip_run++;
-  } else {
-    self->skip_run = 0;
+  {
+    gboolean rc_skip = self->app_rc
+        && gst_va_rate_control_should_skip (&self->app_rate_control,
+            GST_VA_RC_FRAME_P);
+    if (((self->skip_repeats && frame->base.repeat) || rc_skip)
+        && frame->type == GST_H265_P_SLICE && self->gop.num_bframes == 0
+        && self->skip_pps_valid && !_is_tile_enabled (self)
+        && !_is_scc_enabled (self) && self->skip_run < max_run) {
+      frame->is_skip = TRUE;
+      frame->is_ref = FALSE;
+      self->skip_run++;
+      if (rc_skip && !(self->skip_repeats && frame->base.repeat))
+        self->rate_control_skips++;
+    } else {
+      self->skip_run = 0;
+    }
   }
 
   _track_coded_rate (self, frame->is_skip);
@@ -2912,6 +2921,7 @@ gst_va_h265_enc_reset_state (GstVaBaseEnc * base)
 
   self->skip_run = 0;
   self->skip_pps_valid = FALSE;
+  self->rate_control_skips = 0;
   gst_va_coded_rate_reset (&self->coded_rate);
   self->rc_fps_update = FALSE;
 
@@ -5630,6 +5640,9 @@ gst_va_h265_enc_get_property (GObject * object, guint prop_id,
     case PROP_APP_RATE_CONTROL:
       g_value_set_boolean (value, self->prop.app_rc);
       break;
+    case PROP_RATE_CONTROL_SKIPS:
+      g_value_set_uint64 (value, self->rate_control_skips);
+      break;
     case PROP_INTRA_REFRESH_TYPE:
       g_value_set_enum (value, self->prop.ir_type);
       break;
@@ -6008,6 +6021,11 @@ gst_va_h265_enc_class_init (gpointer g_klass, gpointer class_data)
       "Application rate control",
       "Control the bitrate in the element and encode in CQP mode",
       FALSE, param_flags);
+
+  properties[PROP_RATE_CONTROL_SKIPS] = g_param_spec_uint64 ("rate-control-skips",
+      "Rate control skips",
+      "Number of frames coded as skip pictures because app rate control hit max QP",
+      0, G_MAXUINT64, 0, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
 
   /**
    * GstVaH265Enc:intra-refresh-type:

@@ -98,6 +98,8 @@ void     gst_va_rate_control_set_divisor   (GstVaRateControl * rc,
 void     gst_va_rate_control_pick          (GstVaRateControl * rc,
                                             GstVaRcFrameType type,
                                             GstVaRcFrame * frame);
+gboolean gst_va_rate_control_should_skip   (const GstVaRateControl * rc,
+                                            GstVaRcFrameType type);
 void     gst_va_rate_control_skip          (GstVaRateControl * rc,
                                             guint bits);
 void     gst_va_rate_control_update        (GstVaRateControl * rc,
