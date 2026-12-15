@@ -962,8 +962,11 @@ _clip_to_output (gint64 * dx, gint64 * dy, gint64 * dw, gint64 * dh,
 }
 
 /* Computes the clipped source and destination rectangles for a pad against the
- * compositor output. Returns FALSE when the pad lies completely outside the
- * output. Called with the pad's object lock held. */
+ * compositor output. Returns FALSE when the pad paints nothing, because it
+ * lies completely outside the output or is fully transparent: it then costs no
+ * blit and does not stand in the way of a reuse or a passthrough, while the
+ * aggregator keeps consuming its buffers. Called with the pad's object lock
+ * held. */
 static gboolean
 gst_va_compositor_pad_regions (GstVideoAggregator * vagg,
     GstVideoAggregatorPad * vaggpad, const GstVideoCropMeta * crop,
@@ -982,6 +985,9 @@ gst_va_compositor_pad_regions (GstVideoAggregator * vagg,
       ? GST_VIDEO_INFO_HEIGHT (&vaggpad->info) : pad->height;
   gint64 out_w = GST_VIDEO_INFO_WIDTH (&vagg->info);
   gint64 out_h = GST_VIDEO_INFO_HEIGHT (&vagg->info);
+
+  if (pad->alpha <= 0.0)
+    return FALSE;
 
   if (!_clip_to_output (&dx, &dy, &dw, &dh, &sx, &sy, &sw, &sh, out_w, out_h))
     return FALSE;

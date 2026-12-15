@@ -1869,8 +1869,11 @@ gst_va_filter_compose (GstVaFilter * self, GstVaComposeTransaction * tx)
     };
 
     in_surface = _get_surface_from_buffer (self, sample->buffer);
-    if (in_surface == VA_INVALID_ID)
-      return FALSE;
+    if (in_surface == VA_INVALID_ID) {
+      GST_ERROR_OBJECT (self, "Sample without a valid VA surface");
+      gst_clear_buffer (&sample->buffer);
+      goto fail_end_pic;
+    }
 
     /* (transfer full), unref it */
     gst_buffer_unref (sample->buffer);
