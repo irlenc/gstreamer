@@ -2156,6 +2156,11 @@ _h265_encode_one_frame (GstVaH265Enc * self, GstVideoCodecFrame * gst_frame)
     else if (frame->type == GST_H265_B_SLICE)
       type = GST_VA_RC_FRAME_B;
 
+    if (gst_va_base_enc_take_scene_change (base)) {
+      gst_va_rate_control_scene_change (&self->app_rate_control,
+          GST_VA_RC_SCENE_CHANGE_WINDOW);
+    }
+
     gst_va_rate_control_pick (&self->app_rate_control, type, &frame->rc);
     GST_LOG_OBJECT (self, "Application rate control: poc %d type %d QP %u, "
         "predicted %.0f bits, buffer %.0f of %.0f bits", frame->poc, type,
@@ -2283,7 +2288,10 @@ _decide_skip (GstVaH265Enc * self, GstVaH265EncFrame * frame)
     }
   }
 
-  _track_coded_rate (self, frame->is_skip);
+  /* Only repeated input lowers the rate there is to code. A picture the
+   * rate control skips is one it has no bits for, and raising the budget
+   * of the others would spend the bits the skip saved. */
+  _track_coded_rate (self, frame->is_skip && frame->base.repeat);
 }
 
 static gboolean

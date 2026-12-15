@@ -90,6 +90,8 @@ struct _GstVaBaseEnc
    * retune the running encoder instead of reopening it, which would
    * start a new IDR. */
   gboolean rc_reconf;
+  /* Set by a bbs-scene-change event, taken by the next coded picture. */
+  gboolean scene_change;
   gboolean detect_repeats;
 
   gboolean is_live;
@@ -186,6 +188,7 @@ gboolean              gst_va_base_enc_add_hrd_parameter   (GstVaBaseEnc * base,
                                                            GstVaEncodePicture * picture,
                                                            guint32 rc_mode,
                                                            guint cpb_length_bits);
+gboolean              gst_va_base_enc_take_scene_change   (GstVaBaseEnc * base);
 gboolean              gst_va_base_enc_add_trellis_parameter (GstVaBaseEnc * base,
                                                              GstVaEncodePicture * picture,
                                                              gboolean use_trellis);

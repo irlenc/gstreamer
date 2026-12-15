@@ -30,7 +30,8 @@
  * frame type by exponential smoothing in the log domain from the coded
  * sizes. A P picture gets the per picture budget, corrected towards the
  * planned fullness over half a second, and the QP the model says hits
- * it, moved at most a few steps from the last P picture. I and B
+ * it, moved at most a few steps from the last P picture, plus what the
+ * model itself moved when the content got harder or the bitrate fell. I and B
  * pictures follow the P QP at a fixed offset, so quality does not pump
  * at every intra period; the cost an I picture adds above the budget is
  * paid back evenly by the P pictures of its period. Whatever the
@@ -75,8 +76,8 @@
 #define FEEDBACK_SECONDS 0.5
 #define FEEDBACK_BUFFER_SHARE 0.5
 #define MIN_TARGET_FRACTION 0.1
-/* Largest QP change between consecutive P pictures that the buffer
- * does not force. */
+/* Largest QP change between consecutive P pictures that neither the
+ * buffer, harder content nor a lower bitrate forces. */
 #define MAX_QP_STEP 3
 #define INTRA_QP_OFFSET -2
 #define BIDIR_QP_OFFSET 2
@@ -93,6 +94,11 @@
 /* A P picture within this many octaves of the cost of an I picture is
  * taken as a scene cut. */
 #define CUT_MARGIN 0.5
+/* An I picture this many octaves off its prediction codes new content. */
+#define INTRA_JUMP 1.0
+/* The unpaid excess of earlier I pictures may plan the fullness up to
+ * this level. Above it the next I picture has no room. */
+#define MAX_CARRY_LEVEL 0.5
 /* A picture that costs about this many bits per pixel at the budget
  * codes at REFERENCE_QP. Only the first pictures use it. */
 #define REFERENCE_BPP 0.05
@@ -122,6 +128,29 @@ _add_bits (GstVaRateControl * rc, gdouble bits)
   rc->fullness = MAX (0.0, rc->fullness + bits);
 }
 
+/* The share of the last I picture's excess that is not paid back yet. */
+static gdouble
+_unpaid_share (const GstVaRateControl * rc)
+{
+  if (rc->intra_period <= 1 || rc->ticks_since_intra >= rc->intra_period)
+    return 0.0;
+
+  return 1.0 - (gdouble) rc->ticks_since_intra / rc->intra_period;
+}
+
+/* How far the QP may rise from the last P picture's. Six QP absorb an
+ * octave, so a step that follows the model this far lands on the budget
+ * at once, where MAX_QP_STEP alone overshoots for several pictures. */
+static gint
+_max_step_up (const GstVaRateControl * rc)
+{
+  gdouble octaves =
+      MAX (0.0, rc->log_complexity_p - rc->last_log_complexity_p)
+      + MAX (0.0, log2 (rc->last_bitrate / rc->bitrate));
+
+  return MAX_QP_STEP + (gint) ceil (QP_PER_OCTAVE * octaves);
+}
+
 /* The bits the next P picture should cost: its share of the bitrate,
  * less its share of the last I picture's excess, corrected towards the
  * fullness planned at this point of the intra period. */
@@ -133,11 +162,10 @@ _target_bits (const GstVaRateControl * rc)
   gdouble horizon = MAX (1.0, MIN (rc->fps * FEEDBACK_SECONDS,
           FEEDBACK_BUFFER_SHARE * rc->buffer_size / _drain (rc)));
   gdouble target = budget;
+  gdouble unpaid = _unpaid_share (rc);
 
-  if (rc->intra_period > 1 && rc->ticks_since_intra < rc->intra_period) {
-    gdouble left = 1.0 - (gdouble) rc->ticks_since_intra / rc->intra_period;
-
-    level += rc->intra_excess * left;
+  if (unpaid > 0.0) {
+    level += rc->intra_excess * unpaid;
     target -= rc->intra_excess * rc->divisor / rc->intra_period;
   }
 
@@ -180,6 +208,8 @@ gst_va_rate_control_init (GstVaRateControl * rc, guint bitrate, guint fps_n,
   rc->log_ratio[GST_VA_RC_FRAME_B] = log2 (BIDIR_RATIO);
   for (i = 0; i < GST_VA_RC_FRAME_TYPES; i++)
     rc->last_qp[i] = -1;
+  rc->last_log_complexity_p = rc->log_complexity_p;
+  rc->last_bitrate = rc->bitrate;
 }
 
 void
@@ -219,11 +249,22 @@ gst_va_rate_control_set_divisor (GstVaRateControl * rc, guint divisor)
   rc->divisor = MAX (divisor, 1);
 }
 
+/* The application knows that one of the next @window pictures starts a
+ * new scene, which nothing before its coded size tells the controller.
+ * Until that picture shows up, every picture has to fit the buffer even
+ * if it is coded intra. */
+void
+gst_va_rate_control_scene_change (GstVaRateControl * rc, guint window)
+{
+  rc->scene_change_window = window;
+}
+
 void
 gst_va_rate_control_pick (GstVaRateControl * rc, GstVaRcFrameType type,
     GstVaRcFrame * frame)
 {
   gdouble log_complexity = rc->log_complexity_p + rc->log_ratio[type];
+  gdouble log_worst = log_complexity;
   gdouble limit = rc->buffer_size * OVERFLOW_LEVEL;
   gdouble predicted;
   gint qp, anchor;
@@ -235,8 +276,10 @@ gst_va_rate_control_pick (GstVaRateControl * rc, GstVaRcFrameType type,
     qp = _qp_for_bits (log_complexity, _target_bits (rc));
     if (rc->last_qp[type] >= 0) {
       qp = CLAMP (qp, rc->last_qp[type] - MAX_QP_STEP,
-          rc->last_qp[type] + MAX_QP_STEP);
+          rc->last_qp[type] + _max_step_up (rc));
     }
+    rc->last_log_complexity_p = rc->log_complexity_p;
+    rc->last_bitrate = rc->bitrate;
   } else {
     anchor = rc->last_qp[GST_VA_RC_FRAME_P] >= 0 ?
         rc->last_qp[GST_VA_RC_FRAME_P] : (gint) rc->initial_qp;
@@ -244,15 +287,28 @@ gst_va_rate_control_pick (GstVaRateControl * rc, GstVaRcFrameType type,
         INTRA_QP_OFFSET : BIDIR_QP_OFFSET);
   }
 
+  /* Only the guard assumes the new scene. The fullness is booked with the
+   * normal prediction, since most pictures of the window are normal. */
+  if (rc->scene_change_window > 0) {
+    log_worst = MAX (log_worst,
+        rc->log_complexity_p + rc->log_ratio[GST_VA_RC_FRAME_I]);
+    rc->scene_change_window--;
+  }
+
   qp = CLAMP (qp, (gint) rc->min_qp, (gint) rc->max_qp);
   while (qp < (gint) rc->max_qp && rc->fullness
-      + PREDICTION_MARGIN * _predict_bits (log_complexity, qp) > limit)
+      + PREDICTION_MARGIN * _predict_bits (log_worst, qp) > limit)
     qp++;
 
   predicted = _predict_bits (log_complexity, qp);
 
   if (type == GST_VA_RC_FRAME_I) {
-    rc->intra_excess = MAX (0.0, predicted - _drain (rc) * rc->divisor);
+    gdouble excess = MAX (0.0, predicted - _drain (rc) * rc->divisor);
+    gdouble room = rc->buffer_size * (MAX_CARRY_LEVEL - TARGET_LEVEL) - excess;
+
+    /* A forced I picture comes before the last one is paid back. */
+    rc->intra_excess = excess
+        + CLAMP (rc->intra_excess * _unpaid_share (rc), 0.0, MAX (0.0, room));
     rc->intra_count++;
     rc->ticks_since_intra = 0;
   }
@@ -270,8 +326,6 @@ gst_va_rate_control_pick (GstVaRateControl * rc, GstVaRcFrameType type,
   rc->ticks_since_intra++;
 }
 
-/* A frame period whose picture was not coded by the hardware, a
- * repeat coded as a skip picture of @bits. */
 /* Returns TRUE when even at max_qp the predicted picture would still push the
  * buffer over its overflow limit, so the encoder should emit a skip picture
  * instead of overshooting the target bitrate. */
@@ -290,6 +344,8 @@ gst_va_rate_control_should_skip (const GstVaRateControl * rc,
       (gint) rc->max_qp) > limit;
 }
 
+/* A frame period whose picture was not coded by the hardware, a
+ * repeat coded as a skip picture of @bits. */
 void
 gst_va_rate_control_skip (GstVaRateControl * rc, guint bits)
 {
@@ -326,6 +382,16 @@ gst_va_rate_control_update (GstVaRateControl * rc, const GstVaRcFrame * frame,
      * complexity through their assumed ratio. */
     observed -= rc->log_ratio[frame->type];
     error = observed - rc->log_complexity_p;
+    if (frame->type == GST_VA_RC_FRAME_P && rc->intra_jump != 0.0
+        && fabs (error + rc->intra_jump) < fabs (error)) {
+      /* The P pictures cost what they did before the I picture, so it is
+       * the cost of I pictures against them that changed. */
+      rc->log_ratio[GST_VA_RC_FRAME_I] += rc->intra_jump;
+      error += rc->intra_jump;
+      rc->log_complexity_p -= rc->intra_jump;
+    }
+    if (frame->type == GST_VA_RC_FRAME_P)
+      rc->intra_jump = 0.0;
     if (!rc->seen[frame->type]) {
       alpha = 1.0;
     } else if (frame->type == GST_VA_RC_FRAME_P && !rc->after_cut
@@ -338,6 +404,7 @@ gst_va_rate_control_update (GstVaRateControl * rc, const GstVaRcFrame * frame,
       error -= rc->log_ratio[GST_VA_RC_FRAME_I];
       alpha = 1.0;
       rc->after_cut = TRUE;
+      rc->scene_change_window = 0;
     } else if (fabs (error) > 1.0) {
       alpha = COMPLEXITY_ALPHA_JUMP;
     } else {
@@ -347,9 +414,19 @@ gst_va_rate_control_update (GstVaRateControl * rc, const GstVaRcFrame * frame,
       rc->after_cut = FALSE;
     rc->log_complexity_p += alpha * error;
   } else {
-    observed -= frame->log_complexity_p;
-    rc->log_ratio[frame->type] += RATIO_ALPHA *
-        (observed - rc->log_ratio[frame->type]);
+    error = observed - frame->log_complexity_p - rc->log_ratio[frame->type];
+    if (frame->type == GST_VA_RC_FRAME_I && !rc->intra_ratio_known) {
+      rc->log_ratio[frame->type] += error;
+      rc->intra_ratio_known = TRUE;
+    } else if (frame->type == GST_VA_RC_FRAME_I && fabs (error) > INTRA_JUMP) {
+      /* New content under a key frame. The P pictures after it predict
+       * from it and get harder with it, as after a scene cut. */
+      rc->log_complexity_p += error;
+      rc->intra_jump = error;
+      rc->scene_change_window = 0;
+    } else {
+      rc->log_ratio[frame->type] += RATIO_ALPHA * error;
+    }
   }
 
   rc->seen[frame->type] = TRUE;

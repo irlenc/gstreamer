@@ -31,6 +31,10 @@ typedef enum
   GST_VA_RC_FRAME_TYPES,
 } GstVaRcFrameType;
 
+/* How many coded pictures an announced scene change may take to reach
+ * the encoder, counting the ones queued before it. */
+#define GST_VA_RC_SCENE_CHANGE_WINDOW 4
+
 /* The decision for one picture. The encoder keeps it with the picture
  * and hands it back with the coded size, in whatever order the coded
  * sizes become known. */
@@ -69,6 +73,10 @@ typedef struct
   gdouble log_ratio[GST_VA_RC_FRAME_TYPES];
   gboolean seen[GST_VA_RC_FRAME_TYPES];
   gint last_qp[GST_VA_RC_FRAME_TYPES];
+  /* What the last QP that followed the budget was decided with: a QP
+   * may rise further than usual by what got harder since. */
+  gdouble last_log_complexity_p;
+  gdouble last_bitrate;
   /* What the last I picture cost above a plain picture budget, paid
    * back over the intra period. */
   gdouble intra_excess;
@@ -76,6 +84,13 @@ typedef struct
   guint ticks_since_intra;
   /* The last P picture was taken as a scene cut. */
   gboolean after_cut;
+  /* Pictures left in which an announced scene change is expected. */
+  guint scene_change_window;
+  /* The ratio of the I pictures is measured, not the initial guess. */
+  gboolean intra_ratio_known;
+  /* What the last I picture moved the P complexity by, until a P
+   * picture confirms or refutes it. */
+  gdouble intra_jump;
 } GstVaRateControl;
 
 void     gst_va_rate_control_init          (GstVaRateControl * rc,
@@ -95,6 +110,8 @@ void     gst_va_rate_control_set_qp_range  (GstVaRateControl * rc,
                                             guint max_qp);
 void     gst_va_rate_control_set_divisor   (GstVaRateControl * rc,
                                             guint divisor);
+void     gst_va_rate_control_scene_change  (GstVaRateControl * rc,
+                                            guint window);
 void     gst_va_rate_control_pick          (GstVaRateControl * rc,
                                             GstVaRcFrameType type,
                                             GstVaRcFrame * frame);

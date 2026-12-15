@@ -81,6 +81,7 @@ gst_va_base_enc_reset_state_default (GstVaBaseEnc * base)
   base->min_buffers = 1;
   g_atomic_int_set (&base->reconf, FALSE);
   g_atomic_int_set (&base->rc_reconf, FALSE);
+  g_atomic_int_set (&base->scene_change, FALSE);
   gst_clear_buffer (&base->priv->last_input);
 }
 
@@ -1072,6 +1073,24 @@ gst_va_base_enc_src_query (GstVideoEncoder * venc, GstQuery * query)
   return ret;
 }
 
+/* An application that switches what it feeds the encoder says so with a
+ * custom upstream event, which arrives on the application's thread. */
+static gboolean
+gst_va_base_enc_src_event (GstVideoEncoder * venc, GstEvent * event)
+{
+  GstVaBaseEnc *base = GST_VA_BASE_ENC (venc);
+
+  if (GST_EVENT_TYPE (event) == GST_EVENT_CUSTOM_UPSTREAM
+      && gst_event_has_name (event, "bbs-scene-change")) {
+    GST_DEBUG_OBJECT (base, "Scene change announced");
+    g_atomic_int_set (&base->scene_change, TRUE);
+    gst_event_unref (event);
+    return TRUE;
+  }
+
+  return GST_VIDEO_ENCODER_CLASS (parent_class)->src_event (venc, event);
+}
+
 static gboolean
 gst_va_base_enc_sink_query (GstVideoEncoder * venc, GstQuery * query)
 {
@@ -1175,6 +1194,7 @@ gst_va_base_enc_class_init (GstVaBaseEncClass * klass)
   encoder_class->start = GST_DEBUG_FUNCPTR (gst_va_base_enc_start);
   encoder_class->stop = GST_DEBUG_FUNCPTR (gst_va_base_enc_stop);
   encoder_class->getcaps = GST_DEBUG_FUNCPTR (gst_va_base_enc_get_caps);
+  encoder_class->src_event = GST_DEBUG_FUNCPTR (gst_va_base_enc_src_event);
   encoder_class->src_query = GST_DEBUG_FUNCPTR (gst_va_base_enc_src_query);
   encoder_class->sink_query = GST_DEBUG_FUNCPTR (gst_va_base_enc_sink_query);
   encoder_class->propose_allocation =
@@ -1454,6 +1474,13 @@ gst_va_base_enc_add_trellis_parameter (GstVaBaseEnc * base,
   }
 
   return TRUE;
+}
+
+/* Returns TRUE once for every announced scene change. */
+gboolean
+gst_va_base_enc_take_scene_change (GstVaBaseEnc * base)
+{
+  return g_atomic_int_compare_and_exchange (&base->scene_change, TRUE, FALSE);
 }
 
 /* The driver takes the refresh as part of the picture state, which it
