@@ -56,6 +56,10 @@ guint32               gst_va_display_get_quality_level    (GstVaDisplay * self,
 guint32               gst_va_display_get_intra_refresh    (GstVaDisplay * self,
                                                            VAProfile profile,
                                                            VAEntrypoint entrypoint);
+guint                 gst_va_display_get_roi              (GstVaDisplay * self,
+                                                           VAProfile profile,
+                                                           VAEntrypoint entrypoint,
+                                                           gboolean * qp_delta);
 gboolean              gst_va_display_has_trellis          (GstVaDisplay * self,
                                                            VAProfile profile,
                                                            VAEntrypoint entrypoint);

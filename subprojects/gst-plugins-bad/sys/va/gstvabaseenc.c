@@ -1516,6 +1516,42 @@ gst_va_base_enc_add_intra_refresh_parameter (GstVaBaseEnc * base,
   return TRUE;
 }
 
+/* Like the intra refresh, the regions are picture state: they have to
+ * follow the picture parameters of every picture they apply to. The
+ * driver reads @regions when the picture is encoded, so they have to stay
+ * valid until then. */
+gboolean
+gst_va_base_enc_add_roi_parameter (GstVaBaseEnc * base,
+    GstVaEncodePicture * picture, VAEncROI * regions, guint num_regions)
+{
+  /* *INDENT-OFF* */
+  VAEncMiscParameterBufferROI roi = {
+    .num_roi = num_regions,
+    .max_delta_qp = GST_VA_ROI_MAX_DELTA,
+    .min_delta_qp = GST_VA_ROI_MIN_DELTA,
+    .roi = regions,
+    .roi_flags.bits.roi_value_is_qp_delta = 1,
+  };
+  /* *INDENT-ON* */
+  VAEncMiscParameterType type = VAEncMiscParameterTypeROI;
+  const gsize offset = G_STRUCT_OFFSET (VAEncMiscParameterBuffer, data);
+  guint8 param[sizeof (VAEncMiscParameterBuffer) + sizeof (roi)] = { 0, };
+
+  /* The driver reads the parameter right behind the type. In a struct of
+   * the two, as the other parameters use, the pointer in this one would
+   * make the compiler pad, and the driver would see no regions. */
+  memcpy (param, &type, sizeof (type));
+  memcpy (param + offset, &roi, sizeof (roi));
+
+  if (!gst_va_encoder_add_param (base->encoder, picture,
+          VAEncMiscParameterBufferType, param, offset + sizeof (roi))) {
+    GST_ERROR_OBJECT (base, "Failed to create the ROI parameter");
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
 /* The values and nicks of the msdk encoders' intra-refresh-type, for the
  * modes VA has. */
 GType

@@ -319,6 +319,27 @@ gst_va_display_get_intra_refresh (GstVaDisplay * self,
   return attrib.value;
 }
 
+/* How many regions of interest the driver takes per picture, 0 for none.
+ * @qp_delta tells whether its rate control takes them as QP deltas. In
+ * CQP mode the value of a region is always a delta. */
+guint
+gst_va_display_get_roi (GstVaDisplay * self, VAProfile profile,
+    VAEntrypoint entrypoint, gboolean * qp_delta)
+{
+  VAConfigAttrib attrib;
+  VAConfigAttribValEncROI roi;
+
+  g_return_val_if_fail (GST_IS_VA_DISPLAY (self), 0);
+
+  *qp_delta = FALSE;
+  if (_get_config_attrib (VAConfigAttribEncROI) < 1)
+    return 0;
+
+  roi.value = attrib.value;
+  *qp_delta = roi.bits.roi_rc_qp_delta_support;
+  return roi.bits.num_roi_regions;
+}
+
 gboolean
 gst_va_display_has_trellis (GstVaDisplay * self,
     VAProfile profile, VAEntrypoint entrypoint)

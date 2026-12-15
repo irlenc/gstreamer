@@ -70,6 +70,10 @@ typedef struct
   guint index;
 } GstVaIntraRefresh;
 
+/* The QP deltas the Intel encoders apply to a region natively. */
+#define GST_VA_ROI_MIN_DELTA -8
+#define GST_VA_ROI_MAX_DELTA 7
+
 struct _GstVaEncFrame
 {
   GstVaEncodePicture *picture;
@@ -198,6 +202,10 @@ gboolean              gst_va_base_enc_add_intra_refresh_parameter (GstVaBaseEnc 
                                                                    guint16 location,
                                                                    guint16 size,
                                                                    gint8 qp_delta);
+gboolean              gst_va_base_enc_add_roi_parameter   (GstVaBaseEnc * base,
+                                                           GstVaEncodePicture * picture,
+                                                           VAEncROI * regions,
+                                                           guint num_regions);
 GType                 gst_va_intra_refresh_type_get_type  (void);
 gboolean              gst_va_intra_refresh_setup          (GstVaIntraRefresh * ir,
                                                            GstVaBaseEnc * base,

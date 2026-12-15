@@ -131,6 +131,7 @@ enum
   PROP_INTRA_REFRESH_CYCLE_SIZE,
   PROP_INTRA_REFRESH_QP_DELTA,
   PROP_INTRA_REFRESH_CYCLE_DIST,
+  PROP_ROI_REGIONS,
   /* Must stay last: class_init drops it when rate control is not
    * supported. */
   PROP_RATE_CONTROL,
@@ -140,6 +141,23 @@ enum
 static GParamSpec *properties[N_PROPERTIES];
 
 static GstElementClass *parent_class = NULL;
+
+#define MAX_ROI_REGIONS 16
+/* iHD clips the QP of a region to this. A delta that stops here makes
+ * the driver and the caller agree on the QP. */
+#define ROI_MIN_QP 10
+/* iHD announces 16 regions. In CQP mode it copies one delta per region
+ * into an array of 3, unchecked, and its BRC firmware takes 7 different
+ * deltas and fails the picture for more. */
+#define IHD_MAX_ROI_CQP 3
+#define IHD_MAX_ROI_BRC 7
+
+/* In pixels of the input picture */
+typedef struct
+{
+  guint x, y, w, h;
+  gint delta;
+} RoiRegion;
 
 /* Scale factor for bitrate (HRD bit_rate_scale: min = 6) */
 #define SX_BITRATE 6
@@ -204,6 +222,8 @@ struct _GstVaH264Enc
     guint32 ir_cycle_size;
     gint32 ir_qp_delta;
     guint32 ir_cycle_dist;
+    RoiRegion roi_regions[MAX_ROI_REGIONS];
+    guint num_roi_regions;
   } prop;
 
   /* H264 fields */
@@ -323,6 +343,16 @@ struct _GstVaH264Enc
   guint64 rate_control_skips;
 
   GstVaIntraRefresh ir;
+
+  struct
+  {
+    /* What the driver takes per picture, 0 when it takes none. */
+    guint max_regions;
+    /* Warned about regions this stream cannot have. */
+    gboolean warned;
+    /* The driver reads them when the picture is encoded. */
+    VAEncROI regions[MAX_ROI_REGIONS];
+  } roi;
 };
 
 struct _GstVaH264EncFrame
@@ -787,6 +817,27 @@ _ensure_intra_refresh (GstVaH264Enc * self)
     update_property_uint (base, &self->prop.ir_type,
         VA_ENC_INTRA_REFRESH_NONE, PROP_INTRA_REFRESH_TYPE);
   }
+}
+
+static void
+_ensure_roi (GstVaH264Enc * self)
+{
+  GstVaBaseEnc *base = GST_VA_BASE_ENC (self);
+  gboolean qp_delta, cqp = (_driver_rc_mode (self) == VA_RC_CQP);
+
+  self->roi.warned = FALSE;
+  self->roi.max_regions = MIN (gst_va_display_get_roi (base->display,
+          base->profile, GST_VA_BASE_ENC_ENTRYPOINT (base), &qp_delta),
+      MAX_ROI_REGIONS);
+  if (!cqp && !qp_delta)
+    self->roi.max_regions = 0;
+  if (GST_VA_DISPLAY_IS_IMPLEMENTATION (base->display, INTEL_IHD)) {
+    self->roi.max_regions = MIN (self->roi.max_regions,
+        cqp ? IHD_MAX_ROI_CQP : IHD_MAX_ROI_BRC);
+  }
+
+  GST_DEBUG_OBJECT (self, "The driver takes %u ROI regions per picture",
+      self->roi.max_regions);
 }
 
 /* Derives the level from the currently set limits */
@@ -1816,6 +1867,8 @@ gst_va_h264_enc_reconfig (GstVaBaseEnc * base)
     return FALSE;
 
   _ensure_app_rate_control (self);
+
+  _ensure_roi (self);
 
   _generate_gop_structure (self);
 
@@ -3275,6 +3328,88 @@ _add_recovery_point (GstVaH264Enc * self, GstVaH264EncFrame * frame,
     GST_WARNING_OBJECT (self, "Failed to add the recovery point SEI");
 }
 
+/* Hands the regions to the driver, in whole macroblocks. Without them the
+ * picture is still a good picture, so nothing here but a failure to
+ * create the buffer is an error. */
+static gboolean
+_add_roi (GstVaH264Enc * self, GstVaH264EncFrame * frame)
+{
+  GstVaBaseEnc *base = GST_VA_BASE_ENC (self);
+  RoiRegion regions[MAX_ROI_REGIONS];
+  guint i, num, num_roi = 0;
+  guint width = self->mb_width * 16, height = self->mb_height * 16;
+  gint min_delta = GST_VA_ROI_MIN_DELTA, max_delta = GST_VA_ROI_MAX_DELTA;
+
+  GST_OBJECT_LOCK (self);
+  num = self->prop.num_roi_regions;
+  memcpy (regions, self->prop.roi_regions, num * sizeof (RoiRegion));
+  GST_OBJECT_UNLOCK (self);
+
+  if (num == 0)
+    return TRUE;
+
+  /* The refresh stripe is a region with a QP delta of its own. */
+  if (self->roi.max_regions == 0 || self->ir.mode) {
+    if (!self->roi.warned) {
+      GST_WARNING_OBJECT (self, "Ignoring roi-regions: %s", self->ir.mode ?
+          "not possible with intra refresh" : "not supported by the driver");
+      self->roi.warned = TRUE;
+    }
+    return TRUE;
+  }
+
+  if (_driver_rc_mode (self) == VA_RC_CQP) {
+    gint qp;
+
+    if (self->app_rc)
+      qp = frame->rc.qp;
+    else if (frame->type == GST_H264_I_SLICE)
+      qp = self->rc.qp_i;
+    else if (frame->type == GST_H264_P_SLICE)
+      qp = self->rc.qp_p;
+    else
+      qp = self->rc.qp_b;
+
+    min_delta = CLAMP (ROI_MIN_QP - qp, min_delta, 0);
+    max_delta = MIN (max_delta, 51 - qp);
+  }
+
+  for (i = 0; i < num && num_roi < self->roi.max_regions; i++) {
+    const RoiRegion *r = &regions[i];
+    guint left, top, right, bottom;
+
+    if (r->x >= width || r->y >= height)
+      continue;
+
+    left = GST_ROUND_DOWN_16 (r->x);
+    top = GST_ROUND_DOWN_16 (r->y);
+    right = MIN (GST_ROUND_UP_16 (r->x + r->w), width);
+    bottom = MIN (GST_ROUND_UP_16 (r->y + r->h), height);
+
+    /* *INDENT-OFF* */
+    self->roi.regions[num_roi++] = (VAEncROI) {
+      .roi_rectangle.x = left,
+      .roi_rectangle.y = top,
+      .roi_rectangle.width = right - left,
+      .roi_rectangle.height = bottom - top,
+      .roi_value = CLAMP (r->delta, min_delta, max_delta),
+    };
+    /* *INDENT-ON* */
+  }
+
+  if (i < num && !self->roi.warned) {
+    GST_WARNING_OBJECT (self, "The driver takes %u regions, ignoring the rest "
+        "of roi-regions", self->roi.max_regions);
+    self->roi.warned = TRUE;
+  }
+
+  if (num_roi == 0)
+    return TRUE;
+
+  return gst_va_base_enc_add_roi_parameter (base, frame->base.picture,
+      self->roi.regions, num_roi);
+}
+
 static gboolean
 _encode_one_frame (GstVaH264Enc * self, GstVideoCodecFrame * gst_frame)
 {
@@ -3427,6 +3562,8 @@ _encode_one_frame (GstVaH264Enc * self, GstVideoCodecFrame * gst_frame)
   if (!_fill_picture_parameter (self, frame, &pic_param))
     return FALSE;
   if (!_add_picture_parameter (self, frame, &pic_param))
+    return FALSE;
+  if (!_add_roi (self, frame))
     return FALSE;
 
   /* A repeat coded as a skip picture never gets here, so it does not
@@ -3801,6 +3938,95 @@ _register_debug_category (gpointer data)
   return NULL;
 }
 
+static gboolean
+_parse_roi_region (const gchar * str, RoiRegion * region)
+{
+  gchar **fields = g_strsplit (str, ",", -1);
+  gint64 values[5];
+  gboolean ret = FALSE;
+  guint i;
+
+  if (g_strv_length (fields) != G_N_ELEMENTS (values))
+    goto out;
+
+  for (i = 0; i < G_N_ELEMENTS (values); i++) {
+    gboolean is_delta = (i == 4);
+
+    if (!g_ascii_string_to_signed (g_strstrip (fields[i]), 10,
+            is_delta ? -51 : 0, is_delta ? 51 : G_MAXUINT16, &values[i], NULL))
+      goto out;
+  }
+
+  if (values[2] == 0 || values[3] == 0)
+    goto out;
+
+  region->x = values[0];
+  region->y = values[1];
+  region->w = values[2];
+  region->h = values[3];
+  region->delta = values[4];
+  ret = TRUE;
+
+out:
+  g_strfreev (fields);
+  return ret;
+}
+
+/* Called with the object lock. A string that does not parse changes
+ * nothing. */
+static void
+_set_roi_regions (GstVaH264Enc * self, const gchar * str)
+{
+  RoiRegion regions[MAX_ROI_REGIONS];
+  gchar **entries = g_strsplit (str ? str : "", ";", -1);
+  guint i, num = 0;
+
+  for (i = 0; entries[i]; i++) {
+    if (*g_strstrip (entries[i]) == '\0')
+      continue;
+
+    if (num == MAX_ROI_REGIONS) {
+      GST_WARNING_OBJECT (self, "Only the first %u roi-regions are used",
+          MAX_ROI_REGIONS);
+      break;
+    }
+
+    if (!_parse_roi_region (entries[i], &regions[num])) {
+      GST_WARNING_OBJECT (self, "Ignoring roi-regions \"%s\": \"%s\" is not "
+          "x,y,w,h,delta", str, entries[i]);
+      goto out;
+    }
+    num++;
+  }
+
+  memcpy (self->prop.roi_regions, regions, num * sizeof (RoiRegion));
+  self->prop.num_roi_regions = num;
+
+out:
+  g_strfreev (entries);
+}
+
+/* Called with the object lock. */
+static gchar *
+_get_roi_regions (GstVaH264Enc * self)
+{
+  GString *str;
+  guint i;
+
+  if (self->prop.num_roi_regions == 0)
+    return NULL;
+
+  str = g_string_new (NULL);
+  for (i = 0; i < self->prop.num_roi_regions; i++) {
+    const RoiRegion *r = &self->prop.roi_regions[i];
+
+    g_string_append_printf (str, "%s%u,%u,%u,%u,%d", i > 0 ? ";" : "",
+        r->x, r->y, r->w, r->h, r->delta);
+  }
+
+  return g_string_free (str, FALSE);
+}
+
 static void
 gst_va_h264_enc_init (GTypeInstance * instance, gpointer g_class)
 {
@@ -3829,6 +4055,7 @@ gst_va_h264_enc_init (GTypeInstance * instance, gpointer g_class)
   self->prop.ir_cycle_size = 0;
   self->prop.ir_qp_delta = 0;
   self->prop.ir_cycle_dist = 0;
+  self->prop.num_roi_regions = 0;
   self->prop.mbbrc = 0;
   self->prop.bitrate = 0;
   self->prop.target_percentage = 66;
@@ -3940,6 +4167,10 @@ gst_va_h264_enc_set_property (GObject * object, guint prop_id,
       self->prop.ir_cycle_dist = g_value_get_uint (value);
       no_effect = FALSE;
       g_atomic_int_set (&GST_VA_BASE_ENC (self)->reconf, TRUE);
+      break;
+    case PROP_ROI_REGIONS:
+      _set_roi_regions (self, g_value_get_string (value));
+      no_effect = FALSE;
       break;
     case PROP_MBBRC:{
       /* Macroblock-level rate control.
@@ -4076,6 +4307,9 @@ gst_va_h264_enc_get_property (GObject * object, guint prop_id,
       break;
     case PROP_INTRA_REFRESH_CYCLE_DIST:
       g_value_set_uint (value, self->prop.ir_cycle_dist);
+      break;
+    case PROP_ROI_REGIONS:
+      g_value_take_string (value, _get_roi_regions (self));
       break;
     case PROP_MBBRC:{
       GstVaFeature mbbrc = GST_VA_FEATURE_AUTO;
@@ -4471,6 +4705,23 @@ gst_va_h264_enc_class_init (gpointer g_klass, gpointer class_data)
   properties[PROP_INTRA_REFRESH_CYCLE_DIST] = g_param_spec_uint
       ("intra-refresh-cycle-dist", "Intra refresh cycle dist",
       "Set intra refresh cycle dist", 0, G_MAXUINT16, 0,
+      param_flags | GST_PARAM_MUTABLE_PLAYING);
+
+  /**
+   * GstVaH264Enc:roi-regions:
+   *
+   * Regions coded with a QP of their own, as "x,y,w,h,delta;...". The
+   * rectangle is in pixels and grows to whole macroblocks. The delta is
+   * added to the QP of the picture, so a negative one gives the region
+   * more bits, and is limited to -8 to 7. Where regions overlap the first
+   * one counts. A driver can take fewer regions than are set, and then
+   * uses the first ones. Empty or NULL for none. Not available with intra
+   * refresh.
+   *
+   * Since: 1.30
+   */
+  properties[PROP_ROI_REGIONS] = g_param_spec_string ("roi-regions",
+      "ROI regions", "Regions with a QP delta, as x,y,w,h,delta;...", NULL,
       param_flags | GST_PARAM_MUTABLE_PLAYING);
 
   /**
