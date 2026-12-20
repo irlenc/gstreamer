@@ -142,10 +142,8 @@ static GParamSpec *properties[N_PROPERTIES];
 
 static GstElementClass *parent_class = NULL;
 
-/* iHD announces 16 regions. In CQP mode it copies one delta per region
- * into an array of 3, unchecked, and its BRC firmware takes 7 different
+/* iHD announces 16 regions, but its BRC firmware takes 7 different
  * deltas and fails the picture for more. */
-#define IHD_MAX_ROI_CQP 3
 #define IHD_MAX_ROI_BRC 7
 
 /* Scale factor for bitrate (HRD bit_rate_scale: min = 6) */
@@ -809,8 +807,8 @@ _ensure_roi (GstVaH264Enc * self)
       GST_VA_BASE_ENC_ENTRYPOINT (base), &qp_delta);
   if (!cqp && !qp_delta)
     max_regions = 0;
-  if (GST_VA_DISPLAY_IS_IMPLEMENTATION (base->display, INTEL_IHD))
-    max_regions = MIN (max_regions, cqp ? IHD_MAX_ROI_CQP : IHD_MAX_ROI_BRC);
+  if (!cqp && GST_VA_DISPLAY_IS_IMPLEMENTATION (base->display, INTEL_IHD))
+    max_regions = MIN (max_regions, IHD_MAX_ROI_BRC);
 
   gst_va_roi_reset (&self->roi, max_regions);
   GST_DEBUG_OBJECT (self, "The driver takes %u ROI regions per picture",
