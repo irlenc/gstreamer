@@ -122,6 +122,7 @@ enum
   PROP_INTRA_REFRESH_CYCLE_SIZE,
   PROP_INTRA_REFRESH_QP_DELTA,
   PROP_INTRA_REFRESH_CYCLE_DIST,
+  PROP_ROI_REGIONS,
   /* Must stay last: class_init drops it when rate control is not
    * supported. */
   PROP_RATE_CONTROL,
@@ -402,6 +403,8 @@ struct _GstVaH265Enc
   guint64 rate_control_skips;
 
   GstVaIntraRefresh ir;
+
+  GstVaRoi roi;
 };
 
 struct _GstVaH265EncFrame
@@ -1976,6 +1979,31 @@ _h265_add_recovery_point (GstVaH265Enc * self, GstVaH265EncFrame * frame,
     GST_WARNING_OBJECT (self, "Failed to add the recovery point SEI");
 }
 
+/* The regions grow to blocks of 64 pixels, whole CTUs at any CTU size:
+ * iHD codes the whole picture in CUs of at most 32 pixels when a region
+ * boundary splits a 64 pixel block. */
+static gboolean
+_h265_add_roi (GstVaH265Enc * self, GstVaH265EncFrame * frame)
+{
+  GstVaBaseEnc *base = GST_VA_BASE_ENC (self);
+  gint qp = -1;
+
+  if (_driver_rc_mode (self) == VA_RC_CQP) {
+    if (self->app_rc)
+      qp = frame->rc.qp;
+    else if (frame->type == GST_H265_I_SLICE)
+      qp = self->rc.qp_i;
+    else if (frame->type == GST_H265_P_SLICE)
+      qp = self->rc.qp_p;
+    else
+      qp = self->rc.qp_b;
+  }
+
+  return gst_va_roi_add (&self->roi, base, frame->base.picture,
+      self->luma_width, self->luma_height, 64, qp,
+      self->ir.mode != 0);
+}
+
 static gboolean
 _h265_encode_one_frame (GstVaH265Enc * self, GstVideoCodecFrame * gst_frame)
 {
@@ -2171,6 +2199,8 @@ _h265_encode_one_frame (GstVaH265Enc * self, GstVideoCodecFrame * gst_frame)
   if (!_h265_fill_picture_parameter (self, frame, &pic_param, collocated_poc))
     return FALSE;
   if (!_h265_add_picture_parameter (self, frame, &pic_param))
+    return FALSE;
+  if (!_h265_add_roi (self, frame))
     return FALSE;
 
   /* A repeat coded as a skip picture never gets here, so it does not
@@ -3900,6 +3930,23 @@ _h265_init_app_rate_control (GstVaH265Enc * self)
  * frame size over 32 and hands them to VDEnc unscaled. Other drivers are
  * taken to count CTUs. */
 static void
+_h265_ensure_roi (GstVaH265Enc * self)
+{
+  GstVaBaseEnc *base = GST_VA_BASE_ENC (self);
+  gboolean qp_delta;
+  guint max_regions;
+
+  max_regions = gst_va_display_get_roi (base->display, base->profile,
+      GST_VA_BASE_ENC_ENTRYPOINT (base), &qp_delta);
+  if (_driver_rc_mode (self) != VA_RC_CQP && !qp_delta)
+    max_regions = 0;
+
+  gst_va_roi_reset (&self->roi, max_regions);
+  GST_DEBUG_OBJECT (self, "The driver takes %u ROI regions per picture",
+      self->roi.max_regions);
+}
+
+static void
 _h265_ensure_intra_refresh (GstVaH265Enc * self)
 {
   GstVaBaseEnc *base = GST_VA_BASE_ENC (self);
@@ -4679,11 +4726,16 @@ _h265_setup_encoding_features (GstVaH265Enc * self)
       (features.bits.transform_skip != 0);
 
   /* The CU QP delta serves the driver's rate control, which the
-   * application rate control replaces. */
-  if (_driver_rc_mode (self) != VA_RC_CQP)
+   * application rate control replaces, and the QP deltas of roi-regions.
+   * Those can be set while playing, so a stream that may have them has
+   * the flag in every PPS. */
+  if (_driver_rc_mode (self) != VA_RC_CQP || self->roi.max_regions > 0)
     self->features.cu_qp_delta_enabled_flag = !!features.bits.cu_qp_delta;
   else
     self->features.cu_qp_delta_enabled_flag = 0;
+
+  if (!self->features.cu_qp_delta_enabled_flag)
+    gst_va_roi_reset (&self->roi, 0);
 
   if (self->features.cu_qp_delta_enabled_flag) {
     self->features.diff_cu_qp_delta_depth =
@@ -4724,7 +4776,7 @@ default_options:
   self->features.constrained_intra_pred_flag = FALSE;
   self->features.transform_skip_enabled_flag = TRUE;
   self->features.cu_qp_delta_enabled_flag =
-      (_driver_rc_mode (self) != VA_RC_CQP);
+      (_driver_rc_mode (self) != VA_RC_CQP || self->roi.max_regions > 0);
   self->features.diff_cu_qp_delta_depth = 0;
   self->features.weighted_pred_flag = FALSE;
   self->features.weighted_bipred_flag = FALSE;
@@ -5151,6 +5203,9 @@ gst_va_h265_enc_reconfig (GstVaBaseEnc * base)
   gst_va_intra_refresh_check_gop (&self->ir, base, self->gop.num_bframes,
       self->gop.forward_ref_num);
 
+  /* Before the features: regions need the CU QP delta. */
+  _h265_ensure_roi (self);
+
   _h265_setup_encoding_features (self);
 
   /* With temporal MV prediction, motion is predicted from the collocated
@@ -5393,6 +5448,7 @@ gst_va_h265_enc_init (GTypeInstance * instance, gpointer g_class)
   self->prop.ir_cycle_size = 0;
   self->prop.ir_qp_delta = 0;
   self->prop.ir_cycle_dist = 0;
+  self->roi.num_regions = 0;
   if (properties[PROP_RATE_CONTROL]) {
     self->prop.rc_ctrl =
         G_PARAM_SPEC_ENUM (properties[PROP_RATE_CONTROL])->default_value;
@@ -5531,6 +5587,11 @@ gst_va_h265_enc_set_property (GObject * object, guint prop_id,
       no_effect = FALSE;
       g_atomic_int_set (&GST_VA_BASE_ENC (self)->reconf, TRUE);
       break;
+    case PROP_ROI_REGIONS:
+      gst_va_roi_set_string (&self->roi, GST_OBJECT (self),
+          g_value_get_string (value));
+      no_effect = FALSE;
+      break;
     case PROP_RATE_CONTROL:
       self->prop.rc_ctrl = g_value_get_enum (value);
       no_effect = FALSE;
@@ -5662,6 +5723,9 @@ gst_va_h265_enc_get_property (GObject * object, guint prop_id,
       break;
     case PROP_INTRA_REFRESH_CYCLE_DIST:
       g_value_set_uint (value, self->prop.ir_cycle_dist);
+      break;
+    case PROP_ROI_REGIONS:
+      g_value_take_string (value, gst_va_roi_to_string (&self->roi));
       break;
     case PROP_RATE_CONTROL:
       g_value_set_enum (value, self->prop.rc_ctrl);
@@ -6093,6 +6157,22 @@ gst_va_h265_enc_class_init (gpointer g_klass, gpointer class_data)
   properties[PROP_INTRA_REFRESH_CYCLE_DIST] = g_param_spec_uint
       ("intra-refresh-cycle-dist", "Intra refresh cycle dist",
       "Set intra refresh cycle dist", 0, G_MAXUINT16, 0,
+      param_flags | GST_PARAM_MUTABLE_PLAYING);
+
+  /**
+   * GstVaH265Enc:roi-regions:
+   *
+   * Regions coded with a QP of their own, as "x,y,w,h,delta;...". The
+   * rectangle is in pixels and grows to whole CTUs. The delta is added to
+   * the QP of the picture, so a negative one gives the region more bits,
+   * and is limited to -8 to 7. Where regions overlap the first one counts.
+   * A driver can take fewer regions than are set, and then uses the first
+   * ones. Empty or NULL for none. Not available with intra refresh.
+   *
+   * Since: 1.30
+   */
+  properties[PROP_ROI_REGIONS] = g_param_spec_string ("roi-regions",
+      "ROI regions", "Regions with a QP delta, as x,y,w,h,delta;...", NULL,
       param_flags | GST_PARAM_MUTABLE_PLAYING);
 
   if (vah265enc_class->rate_control_type > 0) {
