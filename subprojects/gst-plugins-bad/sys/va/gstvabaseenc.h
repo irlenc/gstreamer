@@ -73,6 +73,29 @@ typedef struct
 /* The QP deltas the Intel encoders apply to a region natively. */
 #define GST_VA_ROI_MIN_DELTA -8
 #define GST_VA_ROI_MAX_DELTA 7
+#define GST_VA_ROI_MAX_REGIONS 16
+
+/* In pixels of the input picture */
+typedef struct
+{
+  guint x, y, w, h;
+  gint delta;
+} GstVaRoiRegion;
+
+/* The roi-regions of an encoder. @regions and @num_regions are the
+ * property, guarded by the object lock. The rest is the stream's. */
+typedef struct
+{
+  GstVaRoiRegion regions[GST_VA_ROI_MAX_REGIONS];
+  guint num_regions;
+
+  /* What the driver takes per picture, 0 when it takes none. */
+  guint max_regions;
+  /* Warned about regions this stream cannot have. */
+  gboolean warned;
+  /* The driver reads them when the picture is encoded. */
+  VAEncROI va_regions[GST_VA_ROI_MAX_REGIONS];
+} GstVaRoi;
 
 struct _GstVaEncFrame
 {
@@ -206,6 +229,20 @@ gboolean              gst_va_base_enc_add_roi_parameter   (GstVaBaseEnc * base,
                                                            GstVaEncodePicture * picture,
                                                            VAEncROI * regions,
                                                            guint num_regions);
+void                  gst_va_roi_set_string               (GstVaRoi * roi,
+                                                           GstObject * object,
+                                                           const gchar * str);
+gchar *               gst_va_roi_to_string                (GstVaRoi * roi);
+void                  gst_va_roi_reset                    (GstVaRoi * roi,
+                                                           guint max_regions);
+gboolean              gst_va_roi_add                      (GstVaRoi * roi,
+                                                           GstVaBaseEnc * base,
+                                                           GstVaEncodePicture * picture,
+                                                           guint width,
+                                                           guint height,
+                                                           guint align,
+                                                           gint qp,
+                                                           gboolean intra_refresh);
 GType                 gst_va_intra_refresh_type_get_type  (void);
 gboolean              gst_va_intra_refresh_setup          (GstVaIntraRefresh * ir,
                                                            GstVaBaseEnc * base,

@@ -1552,6 +1552,180 @@ gst_va_base_enc_add_roi_parameter (GstVaBaseEnc * base,
   return TRUE;
 }
 
+/* iHD clips the QP of a region to this. A delta that stops here makes
+ * the driver and the caller agree on the QP. */
+#define ROI_MIN_QP 10
+
+static gboolean
+_parse_roi_region (const gchar * str, GstVaRoiRegion * region)
+{
+  gchar **fields = g_strsplit (str, ",", -1);
+  gint64 values[5];
+  gboolean ret = FALSE;
+  guint i;
+
+  if (g_strv_length (fields) != G_N_ELEMENTS (values))
+    goto out;
+
+  for (i = 0; i < G_N_ELEMENTS (values); i++) {
+    gboolean is_delta = (i == 4);
+
+    if (!g_ascii_string_to_signed (g_strstrip (fields[i]), 10,
+            is_delta ? -51 : 0, is_delta ? 51 : G_MAXUINT16, &values[i], NULL))
+      goto out;
+  }
+
+  if (values[2] == 0 || values[3] == 0)
+    goto out;
+
+  region->x = values[0];
+  region->y = values[1];
+  region->w = values[2];
+  region->h = values[3];
+  region->delta = values[4];
+  ret = TRUE;
+
+out:
+  g_strfreev (fields);
+  return ret;
+}
+
+/* @str is "x,y,w,h,delta;...", or NULL for none. Called with the object
+ * lock of @object. A string that does not parse changes nothing. */
+void
+gst_va_roi_set_string (GstVaRoi * roi, GstObject * object, const gchar * str)
+{
+  GstVaRoiRegion regions[GST_VA_ROI_MAX_REGIONS];
+  gchar **entries = g_strsplit (str ? str : "", ";", -1);
+  guint i, num = 0;
+
+  for (i = 0; entries[i]; i++) {
+    if (*g_strstrip (entries[i]) == '\0')
+      continue;
+
+    if (num == GST_VA_ROI_MAX_REGIONS) {
+      GST_WARNING_OBJECT (object, "Only the first %u roi-regions are used",
+          GST_VA_ROI_MAX_REGIONS);
+      break;
+    }
+
+    if (!_parse_roi_region (entries[i], &regions[num])) {
+      GST_WARNING_OBJECT (object, "Ignoring roi-regions \"%s\": \"%s\" is not "
+          "x,y,w,h,delta", str, entries[i]);
+      goto out;
+    }
+    num++;
+  }
+
+  memcpy (roi->regions, regions, num * sizeof (GstVaRoiRegion));
+  roi->num_regions = num;
+
+out:
+  g_strfreev (entries);
+}
+
+/* Called with the object lock. */
+gchar *
+gst_va_roi_to_string (GstVaRoi * roi)
+{
+  GString *str;
+  guint i;
+
+  if (roi->num_regions == 0)
+    return NULL;
+
+  str = g_string_new (NULL);
+  for (i = 0; i < roi->num_regions; i++) {
+    const GstVaRoiRegion *r = &roi->regions[i];
+
+    g_string_append_printf (str, "%s%u,%u,%u,%u,%d", i > 0 ? ";" : "",
+        r->x, r->y, r->w, r->h, r->delta);
+  }
+
+  return g_string_free (str, FALSE);
+}
+
+/* At a reconfig, with what the driver takes for the new stream. */
+void
+gst_va_roi_reset (GstVaRoi * roi, guint max_regions)
+{
+  roi->max_regions = MIN (max_regions, GST_VA_ROI_MAX_REGIONS);
+  roi->warned = FALSE;
+}
+
+/* Hands the regions to the driver, grown to blocks of @align pixels, a
+ * power of two, and clipped to the coded picture. @qp is the QP of the
+ * picture when the driver runs CQP, or -1. Without the regions the picture
+ * is still a good picture, so nothing here but a failure to create the
+ * buffer is an error. */
+gboolean
+gst_va_roi_add (GstVaRoi * roi, GstVaBaseEnc * base,
+    GstVaEncodePicture * picture, guint width, guint height, guint align,
+    gint qp, gboolean intra_refresh)
+{
+  GstVaRoiRegion regions[GST_VA_ROI_MAX_REGIONS];
+  guint i, num, num_roi = 0;
+  gint min_delta = GST_VA_ROI_MIN_DELTA, max_delta = GST_VA_ROI_MAX_DELTA;
+
+  GST_OBJECT_LOCK (base);
+  num = roi->num_regions;
+  memcpy (regions, roi->regions, num * sizeof (GstVaRoiRegion));
+  GST_OBJECT_UNLOCK (base);
+
+  if (num == 0)
+    return TRUE;
+
+  /* The refresh stripe is a region with a QP delta of its own. */
+  if (roi->max_regions == 0 || intra_refresh) {
+    if (!roi->warned) {
+      GST_WARNING_OBJECT (base, "Ignoring roi-regions: %s", intra_refresh ?
+          "not possible with intra refresh" : "not supported by the driver");
+      roi->warned = TRUE;
+    }
+    return TRUE;
+  }
+
+  if (qp >= 0) {
+    min_delta = CLAMP (ROI_MIN_QP - qp, min_delta, 0);
+    max_delta = MIN (max_delta, 51 - qp);
+  }
+
+  for (i = 0; i < num && num_roi < roi->max_regions; i++) {
+    const GstVaRoiRegion *r = &regions[i];
+    guint left, top, right, bottom;
+
+    if (r->x >= width || r->y >= height)
+      continue;
+
+    left = GST_ROUND_DOWN_N (r->x, align);
+    top = GST_ROUND_DOWN_N (r->y, align);
+    right = MIN (GST_ROUND_UP_N (r->x + r->w, align), width);
+    bottom = MIN (GST_ROUND_UP_N (r->y + r->h, align), height);
+
+    /* *INDENT-OFF* */
+    roi->va_regions[num_roi++] = (VAEncROI) {
+      .roi_rectangle.x = left,
+      .roi_rectangle.y = top,
+      .roi_rectangle.width = right - left,
+      .roi_rectangle.height = bottom - top,
+      .roi_value = CLAMP (r->delta, min_delta, max_delta),
+    };
+    /* *INDENT-ON* */
+  }
+
+  if (i < num && !roi->warned) {
+    GST_WARNING_OBJECT (base, "The driver takes %u regions, ignoring the rest "
+        "of roi-regions", roi->max_regions);
+    roi->warned = TRUE;
+  }
+
+  if (num_roi == 0)
+    return TRUE;
+
+  return gst_va_base_enc_add_roi_parameter (base, picture, roi->va_regions,
+      num_roi);
+}
+
 /* The values and nicks of the msdk encoders' intra-refresh-type, for the
  * modes VA has. */
 GType
