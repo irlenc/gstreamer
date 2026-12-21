@@ -294,9 +294,8 @@ _fill_vaapi_pic (GstH265Decoder * decoder, VAPictureHEVC * va_picture,
 
   /* Under SFC decode scaling the aux surface is the decode render target
    * and DPB entry; it only exists in that mode, so preferring it is safe. */
-  if (va_pic->aux_buffer)
-    va_picture->picture_id = gst_va_decode_picture_get_aux_surface (va_pic);
-  else
+  va_picture->picture_id = gst_va_decode_picture_get_aux_surface (va_pic);
+  if (va_picture->picture_id == VA_INVALID_ID)
     va_picture->picture_id = gst_va_decode_picture_get_surface (va_pic);
   va_picture->pic_order_cnt = picture->pic_order_cnt;
   va_picture->flags = 0;

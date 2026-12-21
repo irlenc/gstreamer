@@ -815,9 +815,12 @@ VASurfaceID
 gst_va_decode_picture_get_aux_surface (GstVaDecodePicture * pic)
 {
   g_return_val_if_fail (pic, VA_INVALID_ID);
-  g_return_val_if_fail (pic->aux_buffer, VA_INVALID_ID);
 
-  return gst_va_display_get_buffer_surface (pic->display, pic->aux_buffer);
+  if (pic->aux_buffer)
+    return gst_va_display_get_buffer_surface (pic->display, pic->aux_buffer);
+
+  g_return_val_if_fail (pic->gstbuffer, VA_INVALID_ID);
+  return gst_va_buffer_get_aux_surface (pic->gstbuffer);
 }
 
 void
