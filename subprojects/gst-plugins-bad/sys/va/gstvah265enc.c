@@ -4992,13 +4992,12 @@ done:
       self->features.max_transform_hierarchy_depth_intra);
 }
 
-/* Retunes the bitrate of a running encoder. The driver resets its
- * BRC when the rate control parameters change on a non IDR picture
+/* Retunes the bitrate and the CPB size of a running encoder. The driver
+ * resets its BRC when the bitrate changes on a non IDR picture
  * (media-driver sets bResetBRC), so a live bitrate change does not
- * have to reopen the encoder and start a new GOP. A change of level,
- * tier or rate control mode still takes the full reconfig. The VPS
- * and SPS HRD carry the new bitrate from the next IDR on, exactly as
- * they would after a full reconfig. */
+ * have to reopen the encoder and start a new GOP. The stream carries no
+ * HRD parameters, so neither value is in its headers. A change of level,
+ * tier or rate control mode still takes the full reconfig. */
 static gboolean
 gst_va_h265_enc_reconfig_rate_control (GstVaBaseEnc * base)
 {
@@ -5006,6 +5005,9 @@ gst_va_h265_enc_reconfig_rate_control (GstVaBaseEnc * base)
   guint8 level_idc = self->level_idc;
   gboolean tier_flag = self->tier_flag;
   guint32 rc_ctrl_mode = self->rc.rc_ctrl_mode;
+  guint max_bitrate_bits = self->rc.max_bitrate_bits;
+  guint target_bitrate_bits = self->rc.target_bitrate_bits;
+  guint cpb_length_bits = self->rc.cpb_length_bits;
 
   if (!base->encoder || !gst_va_encoder_is_open (base->encoder))
     return FALSE;
@@ -5049,8 +5051,16 @@ gst_va_h265_enc_reconfig_rate_control (GstVaBaseEnc * base)
       || self->tier_flag != tier_flag)
     return FALSE;
 
+  /* The driver only resets its BRC, which is what makes it read the HRD
+   * again, when the bitrate or the frame rate changes. */
+  if (!self->app_rc && self->rc.cpb_length_bits != cpb_length_bits
+      && self->rc.max_bitrate_bits == max_bitrate_bits
+      && self->rc.target_bitrate_bits == target_bitrate_bits)
+    return FALSE;
+
   GST_INFO_OBJECT (self, "Rate control retuned in place: max bitrate %u, "
-      "target bitrate %u kbps", self->rc.max_bitrate, self->rc.target_bitrate);
+      "target bitrate %u kbps, cpb size %u kbits", self->rc.max_bitrate,
+      self->rc.target_bitrate, self->rc.cpb_size);
 
   /* The driver runs CQP and has no rate control to retune. */
   if (self->app_rc) {
@@ -5600,7 +5610,7 @@ gst_va_h265_enc_set_property (GObject * object, guint prop_id,
     case PROP_CPB_SIZE:
       self->prop.cpb_size = g_value_get_uint (value);
       no_effect = FALSE;
-      g_atomic_int_set (&GST_VA_BASE_ENC (self)->reconf, TRUE);
+      g_atomic_int_set (&GST_VA_BASE_ENC (self)->rc_reconf, TRUE);
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
