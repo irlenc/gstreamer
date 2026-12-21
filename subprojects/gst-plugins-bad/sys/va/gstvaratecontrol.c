@@ -212,6 +212,8 @@ gst_va_rate_control_init (GstVaRateControl * rc, guint bitrate, guint fps_n,
   rc->last_bitrate = rc->bitrate;
 }
 
+/* Retunes a running controller to a new bitrate, a new buffer size, or
+ * both. */
 void
 gst_va_rate_control_set_bitrate (GstVaRateControl * rc, guint bitrate,
     guint buffer_size)
@@ -222,11 +224,22 @@ gst_va_rate_control_set_bitrate (GstVaRateControl * rc, guint bitrate,
 
   new_size = buffer_size > 0 ? buffer_size : bitrate;
 
-  /* Keep the buffer as full, relatively, as it was. The complexity
-   * model does not depend on the bitrate, so the next picture already
-   * gets the QP of the new target, within the QP step. */
-  rc->fullness *= new_size / rc->buffer_size;
-  rc->intra_excess *= new_size / rc->buffer_size;
+  /* The complexity model does not depend on the bitrate, so the next
+   * picture already gets the QP of the new target, within the QP step.
+   *
+   * A smaller buffer stays as full, relatively, as it was: the bits a
+   * large buffer held may not even fit it, and the overflow guard would
+   * answer with a jump to a coarse QP. In a larger buffer the same
+   * scaling would invent bits nobody coded, and the P pictures would
+   * starve to pay them back. There the fullness keeps its distance in
+   * bits to the planned level, which moves with the size, and the unpaid
+   * excess of the last I picture is what it was. */
+  if (new_size < rc->buffer_size) {
+    rc->fullness *= new_size / rc->buffer_size;
+    rc->intra_excess *= new_size / rc->buffer_size;
+  } else {
+    rc->fullness += TARGET_LEVEL * (new_size - rc->buffer_size);
+  }
   rc->buffer_size = new_size;
   rc->bitrate = bitrate;
 }
